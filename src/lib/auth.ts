@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { getUserById } from "@/lib/db";
 import {
   SESSION_COOKIE_NAME,
   signSessionToken,
@@ -17,11 +17,8 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   const payload = await verifySessionToken(token);
   if (!payload) return null;
 
-  // Verify user still exists and is active in SQLite
-  const dbUser = await prisma.user.findUnique({
-    where: { id: payload.id },
-    select: { id: true, name: true, email: true, role: true, isActive: true },
-  });
+  // Verify user still exists and is active in Firestore
+  const dbUser = await getUserById(payload.id);
 
   if (!dbUser || !dbUser.isActive) return null;
   if (dbUser.role !== "ADMIN" && dbUser.role !== "ACCOUNTANT") return null;

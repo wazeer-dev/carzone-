@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { createExpense, getErrorStatusAndMessage, listExpenses } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import { round2 } from "@/lib/gst";
@@ -32,9 +32,7 @@ export async function GET(request: Request) {
   const paymentMode = searchParams.get("paymentMode") || "ALL";
   const search = (searchParams.get("search") || "").trim().toLowerCase();
 
-  const expenses = await prisma.expense.findMany({
-    orderBy: { expenseDate: "desc" },
-  });
+  const expenses = await listExpenses("desc");
 
   const filtered = expenses.filter((e) => {
     const dk = toISTDateKey(e.expenseDate);
@@ -95,66 +93,25 @@ export async function POST(request: Request) {
       paidAmount >= totalAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "UNPAID";
 
     const expenseDate = d.expenseDate ? new Date(d.expenseDate) : new Date();
-    const year = new Date().getFullYear();
-    const count = await prisma.expense.count();
-    const expenseNumber = `EXP-${year}-${String(count + 82).padStart(3, "0")}`;
+    if (Number.isNaN(expenseDate.getTime())) {
+      return NextResponse.json({ error: "Invalid expense date" }, { status: 400 });
+    }
 
-    const created = await prisma.$transaction(async (tx) => {
-      const exp = await tx.expense.create({
-        data: {
-          expenseNumber,
-          expenseDate,
-          type: d.type,
-          category: d.category.trim(),
-          title: d.title.trim(),
-          vendorName: d.vendorName?.trim() || null,
-          billNumber: d.billNumber?.trim() || null,
-          amount: round2(d.amount),
-          gstAmount: round2(d.gstAmount),
-          totalAmount,
-          paidAmount,
-          paymentStatus,
-          paymentMode: d.paymentMode,
-          notes: d.notes?.trim() || null,
-          createdById: auth.user.id,
-        },
-      });
-
-      if (d.type === "SUPPLIER_PURCHASE" && exp.vendorName) {
-        await tx.ledgerEntry.create({
-          data: {
-            entryDate: expenseDate,
-            partyType: "SUPPLIER",
-            partyName: exp.vendorName,
-            entryType: "CREDIT",
-            transactionKind: "PURCHASE_BILL",
-            amount: totalAmount,
-            paymentMode: "CREDIT",
-            reference: exp.billNumber || exp.expenseNumber,
-            notes: exp.title,
-            expenseId: exp.id,
-          },
-        });
-
-        if (paidAmount > 0) {
-          await tx.ledgerEntry.create({
-            data: {
-              entryDate: expenseDate,
-              partyType: "SUPPLIER",
-              partyName: exp.vendorName,
-              entryType: "DEBIT",
-              transactionKind: "SUPPLIER_PAYMENT",
-              amount: paidAmount,
-              paymentMode: d.paymentMode === "CREDIT" ? "BANK_TRANSFER" : d.paymentMode,
-              reference: exp.billNumber || exp.expenseNumber,
-              notes: `Paid against ${exp.billNumber || exp.expenseNumber}`,
-              expenseId: exp.id,
-            },
-          });
-        }
-      }
-
-      return exp;
+    const created = await createExpense({
+      expenseDate,
+      type: d.type,
+      category: d.category,
+      title: d.title,
+      vendorName: d.vendorName,
+      billNumber: d.billNumber,
+      amount: d.amount,
+      gstAmount: d.gstAmount,
+      paidAmount,
+      totalAmount,
+      paymentStatus,
+      paymentMode: d.paymentMode,
+      notes: d.notes,
+      createdById: auth.user.id,
     });
 
     await logAudit({
@@ -167,8 +124,11 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ expense: created }, { status: 201 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to save expense";
-    return NextResponse.json({ error: message }, { status: 400 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to save expense"
+    );
+    return NextResponse.json({ error: message }, { status });
   }
 }
 

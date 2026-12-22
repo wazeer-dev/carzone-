@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import {
+  listExpenses,
+  listInvoices,
+  listLedgerEntries,
+  listProducts,
+  listWorkJobs,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import { toISTDateKey } from "@/lib/format";
@@ -35,10 +41,7 @@ export async function GET(
 
   switch (type) {
     case "sales-gst-register": {
-      const allInvoices = await prisma.invoice.findMany({
-        orderBy: { invoiceDate: "desc" },
-        include: { items: true },
-      });
+      const allInvoices = await listInvoices("desc");
       const filtered = allInvoices.filter((i) => inRange(i.invoiceDate));
       buffer = buildSalesGstWorkbook(filtered);
       filename = `CarZone-GSTR1-Sales-Register-${startDate || "ALL"}-to-${endDate || "ALL"}.xlsx`;
@@ -47,8 +50,8 @@ export async function GET(
 
     case "profit-loss-expenses": {
       const [allInvoices, allExpenses] = await Promise.all([
-        prisma.invoice.findMany({ orderBy: { invoiceDate: "desc" } }),
-        prisma.expense.findMany({ orderBy: { expenseDate: "desc" } }),
+        listInvoices("desc"),
+        listExpenses("desc"),
       ]);
       buffer = buildProfitLossWorkbook({
         startDate: startDate || "Beginning",
@@ -61,9 +64,10 @@ export async function GET(
     }
 
     case "inventory-valuation": {
-      const products = await prisma.product.findMany({
-        where: { isActive: true },
-        orderBy: [{ category: "asc" }, { name: "asc" }],
+      const products = await listProducts(true);
+      products.sort((a, b) => {
+        const cat = a.category.localeCompare(b.category);
+        return cat !== 0 ? cat : a.name.localeCompare(b.name);
       });
       buffer = buildInventoryValuationWorkbook(products);
       filename = `CarZone-Inventory-Valuation-${toISTDateKey(new Date())}.xlsx`;
@@ -71,14 +75,7 @@ export async function GET(
     }
 
     case "work-pipeline": {
-      const works = await prisma.workJob.findMany({
-        orderBy: { createdAt: "desc" },
-        include: {
-          invoice: {
-            select: { invoiceNumber: true, grandTotal: true, paymentStatus: true },
-          },
-        },
-      });
+      const works = await listWorkJobs({ orderByField: "createdAt" });
       const filtered = works.filter((w) => inRange(w.createdAt));
       buffer = buildWorkPipelineWorkbook(filtered);
       filename = `CarZone-Work-Pipeline-${startDate || "ALL"}-to-${endDate || "ALL"}.xlsx`;
@@ -86,9 +83,7 @@ export async function GET(
     }
 
     case "ledger-statement": {
-      const entries = await prisma.ledgerEntry.findMany({
-        orderBy: { entryDate: "desc" },
-      });
+      const entries = await listLedgerEntries();
       const filtered = entries.filter((e) => inRange(e.entryDate));
       buffer = buildLedgerStatementWorkbook({ entries: filtered });
       filename = `CarZone-Ledger-Statement-${startDate || "ALL"}-to-${endDate || "ALL"}.xlsx`;

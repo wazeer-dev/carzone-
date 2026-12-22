@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { bulkUpsertProducts, getProductsBySkus } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import { parseInventoryExcelBuffer } from "@/lib/excel";
@@ -24,12 +24,7 @@ export async function POST(request: Request) {
     const { rows, errors } = parseInventoryExcelBuffer(arrayBuffer);
 
     const existingSkus = new Set(
-      (
-        await prisma.product.findMany({
-          where: { sku: { in: rows.map((r) => r.sku) } },
-          select: { sku: true },
-        })
-      ).map((p) => p.sku)
+      (await getProductsBySkus(rows.map((r) => r.sku))).map((p) => p.sku)
     );
 
     const annotatedRows = rows.map((r) => ({
@@ -58,51 +53,7 @@ export async function POST(request: Request) {
       );
     }
 
-    let createdCount = 0;
-    let updatedCount = 0;
-
-    await prisma.$transaction(async (tx) => {
-      for (const row of annotatedRows) {
-        if (row.operation === "UPDATE") {
-          await tx.product.update({
-            where: { sku: row.sku },
-            data: {
-              name: row.name,
-              category: row.category,
-              compatibleModels: row.compatibleModels,
-              hsnCode: row.hsnCode,
-              purchasePrice: row.purchasePrice,
-              sellingPrice: row.sellingPrice,
-              gstRate: row.gstRate,
-              stock: row.stock,
-              lowStockThreshold: row.lowStockThreshold,
-              unit: row.unit,
-              supplierName: row.supplierName,
-              isActive: true,
-            },
-          });
-          updatedCount += 1;
-        } else {
-          await tx.product.create({
-            data: {
-              sku: row.sku,
-              name: row.name,
-              category: row.category,
-              compatibleModels: row.compatibleModels,
-              hsnCode: row.hsnCode,
-              purchasePrice: row.purchasePrice,
-              sellingPrice: row.sellingPrice,
-              gstRate: row.gstRate,
-              stock: row.stock,
-              lowStockThreshold: row.lowStockThreshold,
-              unit: row.unit,
-              supplierName: row.supplierName,
-            },
-          });
-          createdCount += 1;
-        }
-      }
-    });
+    const { createdCount, updatedCount } = await bulkUpsertProducts(rows);
 
     await logAudit({
       user: auth.user,

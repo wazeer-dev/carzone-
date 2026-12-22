@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import {
+  listExpenses,
+  listInvoices,
+  listLedgerEntries,
+  listWorkJobs,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { toISTDateKey } from "@/lib/format";
 
@@ -12,21 +17,10 @@ export async function GET() {
   const currentMonthKey = todayKey.slice(0, 7);
 
   const [invoices, expenses, ledgerEntries, readyWorks] = await Promise.all([
-    prisma.invoice.findMany({
-      orderBy: { invoiceDate: "desc" },
-      include: { workJob: { select: { jobNumber: true } } },
-    }),
-    prisma.expense.findMany({
-      orderBy: { expenseDate: "desc" },
-    }),
-    prisma.ledgerEntry.findMany({
-      orderBy: { entryDate: "desc" },
-    }),
-    prisma.workJob.findMany({
-      where: { status: "COMPLETED", invoice: null },
-      orderBy: { completedAt: "desc" },
-      include: { items: true },
-    }),
+    listInvoices("desc"),
+    listExpenses("desc"),
+    listLedgerEntries(),
+    listWorkJobs({ unbilledCompletedOnly: true, orderByField: "completedAt" }),
   ]);
 
   // Receivables & Payables from Ledger

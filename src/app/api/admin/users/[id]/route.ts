@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { getErrorStatusAndMessage, updateUser } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { hashPassword } from "@/lib/password";
 import { logAudit } from "@/lib/audit";
@@ -20,11 +20,6 @@ export async function PATCH(
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;
-  const existing = await prisma.user.findUnique({ where: { id } });
-  if (!existing) {
-    return NextResponse.json({ error: "User not found" }, { status: 404 });
-  }
-
   const body = await request.json();
   const parsed = patchUserSchema.safeParse(body);
   if (!parsed.success) {
@@ -44,38 +39,30 @@ export async function PATCH(
 
   const passwordHash = d.newPassword ? await hashPassword(d.newPassword) : undefined;
 
-  const updated = await prisma.user.update({
-    where: { id },
-    data: {
-      name: d.name?.trim(),
-      phone: d.phone !== undefined ? d.phone?.trim() || null : undefined,
+  try {
+    const updated = await updateUser(id, {
+      name: d.name,
+      phone: d.phone,
       isActive: d.isActive,
       passwordHash,
-    },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      phone: true,
-      role: true,
-      isActive: true,
-      lastLoginAt: true,
-      createdAt: true,
-    },
-  });
+    });
 
-  await logAudit({
-    user: auth.user,
-    action: d.newPassword
-      ? "USER_PASSWORD_RESET"
-      : d.isActive !== undefined
-        ? "USER_STATUS_CHANGED"
-        : "USER_UPDATED",
-    entityType: "User",
-    entityId: updated.id,
-    details: `Updated user ${updated.name} (${updated.email}) — Active: ${updated.isActive}`,
-  });
+    await logAudit({
+      user: auth.user,
+      action: d.newPassword
+        ? "USER_PASSWORD_RESET"
+        : d.isActive !== undefined
+          ? "USER_STATUS_CHANGED"
+          : "USER_UPDATED",
+      entityType: "User",
+      entityId: updated.id,
+      details: `Updated user ${updated.name} (${updated.email}) — Active: ${updated.isActive}`,
+    });
 
-  return NextResponse.json({ user: updated });
+    return NextResponse.json({ user: updated });
+  } catch (err) {
+    const { status, message } = getErrorStatusAndMessage(err, "Failed to update user");
+    return NextResponse.json({ error: message }, { status });
+  }
 }
 

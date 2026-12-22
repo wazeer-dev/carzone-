@@ -1,8 +1,37 @@
-import { PrismaClient } from "@prisma/client";
+import fs from "node:fs";
+import path from "node:path";
 import bcrypt from "bcryptjs";
-import { calculateGstInvoice } from "../src/lib/gst";
+import { getFirestoreDb } from "../lib/firebase-admin";
+import {
+  COLLECTIONS,
+  type DbInvoiceItem,
+  type DbProduct,
+  type DbWorkJobItem,
+} from "../lib/db-types";
+import { calculateGstInvoice } from "../lib/gst";
 
-const prisma = new PrismaClient();
+function loadLocalEnv(): void {
+  const envPath = path.resolve(process.cwd(), ".env");
+  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(envPath, "utf8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = value;
+    }
+  }
+}
 
 function hoursFromNow(hours: number): Date {
   return new Date(Date.now() + hours * 60 * 60 * 1000);
@@ -23,27 +52,53 @@ function monthsAgo(months: number, day = 15): Date {
   return d;
 }
 
+async function clearCollection(collectionName: string): Promise<void> {
+  const db = getFirestoreDb();
+  const snap = await db.collection(collectionName).select().get();
+  if (snap.empty) return;
+
+  for (let i = 0; i < snap.docs.length; i += 400) {
+    const batch = db.batch();
+    for (const doc of snap.docs.slice(i, i + 400)) {
+      batch.delete(doc.ref);
+    }
+    await batch.commit();
+  }
+}
+
 async function main() {
-  console.log("Seeding CarZone Pro database...");
+  loadLocalEnv();
+  const db = getFirestoreDb();
+  const projectId =
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
+    "carzone-581b6";
 
-  // Clear existing data in dependency order
-  await prisma.auditLog.deleteMany();
-  await prisma.dailyReconciliation.deleteMany();
-  await prisma.ledgerEntry.deleteMany();
-  await prisma.invoiceItem.deleteMany();
-  await prisma.invoice.deleteMany();
-  await prisma.expense.deleteMany();
-  await prisma.workJobItem.deleteMany();
-  await prisma.workJob.deleteMany();
-  await prisma.product.deleteMany();
-  await prisma.user.deleteMany();
+  console.log(`Seeding CarZone Pro Cloud Firestore (${projectId})...`);
 
-  // 1. Users
+  await Promise.all([
+    clearCollection(COLLECTIONS.AUDIT_LOGS),
+    clearCollection(COLLECTIONS.DAILY_RECONCILIATIONS),
+    clearCollection(COLLECTIONS.LEDGER_ENTRIES),
+    clearCollection(COLLECTIONS.INVOICES),
+    clearCollection(COLLECTIONS.EXPENSES),
+    clearCollection(COLLECTIONS.WORK_JOBS),
+    clearCollection(COLLECTIONS.PRODUCTS),
+    clearCollection(COLLECTIONS.USERS),
+    clearCollection(COLLECTIONS.COUNTERS),
+  ]);
+
+  const now = new Date();
   const adminHash = await bcrypt.hash("Admin@123", 10);
   const accountsHash = await bcrypt.hash("Accounts@123", 10);
 
-  const admin = await prisma.user.create({
-    data: {
+  // 1. Users
+  const adminRef = db.collection(COLLECTIONS.USERS).doc();
+  const accountantRef = db.collection(COLLECTIONS.USERS).doc();
+  const rahulRef = db.collection(COLLECTIONS.USERS).doc();
+
+  await Promise.all([
+    adminRef.set({
       name: "Arjun Menon",
       email: "admin@carzonepro.in",
       phone: "+91 98470 54321",
@@ -51,11 +106,10 @@ async function main() {
       role: "ADMIN",
       isActive: true,
       lastLoginAt: hoursFromNow(-2),
-    },
-  });
-
-  const accountant = await prisma.user.create({
-    data: {
+      createdAt: now,
+      updatedAt: now,
+    }),
+    accountantRef.set({
       name: "Meera Nair",
       email: "accounts@carzonepro.in",
       phone: "+91 98471 88210",
@@ -63,19 +117,21 @@ async function main() {
       role: "ACCOUNTANT",
       isActive: true,
       lastLoginAt: hoursFromNow(-1),
-    },
-  });
-
-  await prisma.user.create({
-    data: {
+      createdAt: now,
+      updatedAt: now,
+    }),
+    rahulRef.set({
       name: "Rahul Krishnan",
       email: "rahul.accounts@carzonepro.in",
       phone: "+91 97450 33190",
       passwordHash: accountsHash,
       role: "ACCOUNTANT",
       isActive: true,
-    },
-  });
+      lastLoginAt: null,
+      createdAt: now,
+      updatedAt: now,
+    }),
+  ]);
 
   // 2. Car Accessories Product Catalog
   const productSeed = [
@@ -319,362 +375,222 @@ async function main() {
     },
   ];
 
-  const products: Record<string, Awaited<ReturnType<typeof prisma.product.create>>> = {};
+  const products: Record<string, DbProduct> = {};
+  const prodBatch = db.batch();
   for (const p of productSeed) {
-    const created = await prisma.product.create({ data: p });
-    products[p.sku] = created;
+    const ref = db.collection(COLLECTIONS.PRODUCTS).doc();
+    const record: DbProduct = {
+      id: ref.id,
+      ...p,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    prodBatch.set(ref, { ...p, isActive: true, createdAt: now, updatedAt: now });
+    products[p.sku] = record;
+  }
+  await prodBatch.commit();
+
+  // 3. Work Pipeline Jobs
+  function buildWorkItems(
+    workJobId: string,
+    skus: string[]
+  ): { items: DbWorkJobItem[]; itemProductIds: string[] } {
+    const items = skus.map((sku) => {
+      const prod = products[sku];
+      return {
+        id: db.collection(COLLECTIONS.WORK_JOBS).doc().id,
+        workJobId,
+        productId: prod.id,
+        itemName: prod.name,
+        sku: prod.sku,
+        quantity: 1,
+        unitPrice: prod.sellingPrice,
+        gstRate: prod.gstRate,
+      };
+    });
+    return {
+      items,
+      itemProductIds: items
+        .map((i) => i.productId)
+        .filter((id): id is string => Boolean(id)),
+    };
   }
 
-  // 3. Work Pipeline Jobs (covering Pending, In Progress, Due Soon, Overdue, Completed unbilled & billed)
-  const job1 = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-101",
-      vehicleNumber: "KL-07-CZ-4821",
-      customerName: "Vikramaditya Varma",
-      customerPhone: "+91 98950 11234",
-      carMakeModel: "Hyundai Creta SX(O) 2025",
-      accessoriesSummary: "Sony XAV-AX3200 Stereo + JBL Component Speakers + 7D Floor Mats",
-      laborCharge: 1800,
+  async function seedWorkJob(input: {
+    jobNumber: string;
+    vehicleNumber: string;
+    customerName: string;
+    customerPhone: string;
+    carMakeModel: string;
+    accessoriesSummary: string;
+    laborCharge: number;
+    assignedTechnician: string;
+    priority: "LOW" | "MEDIUM" | "HIGH";
+    status: "PENDING" | "IN_PROGRESS" | "COMPLETED";
+    deadline: Date;
+    completedAt?: Date | null;
+    notes?: string | null;
+    skus: string[];
+  }): Promise<string> {
+    const ref = db.collection(COLLECTIONS.WORK_JOBS).doc();
+    const { items, itemProductIds } = buildWorkItems(ref.id, input.skus);
+    await ref.set({
+      jobNumber: input.jobNumber,
+      vehicleNumber: input.vehicleNumber,
+      customerName: input.customerName,
+      customerPhone: input.customerPhone,
+      carMakeModel: input.carMakeModel,
+      accessoriesSummary: input.accessoriesSummary,
+      laborCharge: input.laborCharge,
       laborGstRate: 18,
-      assignedTechnician: "Suresh Babu",
-      priority: "HIGH",
-      status: "IN_PROGRESS",
-      deadline: hoursFromNow(1.2), // Due within 2 hours (Amber alert!)
-      notes: "Steering wheel control coupler verified; reverse camera feed testing remaining.",
+      assignedTechnician: input.assignedTechnician,
+      assignedStaffId: null,
+      priority: input.priority,
+      status: input.status,
+      deadline: input.deadline,
+      completedAt: input.completedAt ?? null,
+      notes: input.notes ?? null,
       stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["AUD-SNY-XAV3200"].id,
-            itemName: products["AUD-SNY-XAV3200"].name,
-            sku: "AUD-SNY-XAV3200",
-            quantity: 1,
-            unitPrice: products["AUD-SNY-XAV3200"].sellingPrice,
-            gstRate: products["AUD-SNY-XAV3200"].gstRate,
-          },
-          {
-            productId: products["AUD-JBL-STG600"].id,
-            itemName: products["AUD-JBL-STG600"].name,
-            sku: "AUD-JBL-STG600",
-            quantity: 1,
-            unitPrice: products["AUD-JBL-STG600"].sellingPrice,
-            gstRate: products["AUD-JBL-STG600"].gstRate,
-          },
-          {
-            productId: products["MAT-7D-SUV"].id,
-            itemName: products["MAT-7D-SUV"].name,
-            sku: "MAT-7D-SUV",
-            quantity: 1,
-            unitPrice: products["MAT-7D-SUV"].sellingPrice,
-            gstRate: products["MAT-7D-SUV"].gstRate,
-          },
-        ],
-      },
-    },
+      items,
+      itemProductIds,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return ref.id;
+  }
+
+  const job1Id = await seedWorkJob({
+    jobNumber: "JOB-2026-101",
+    vehicleNumber: "KL-07-CZ-4821",
+    customerName: "Vikramaditya Varma",
+    customerPhone: "+91 98950 11234",
+    carMakeModel: "Hyundai Creta SX(O) 2025",
+    accessoriesSummary: "Sony XAV-AX3200 Stereo + JBL Component Speakers + 7D Floor Mats",
+    laborCharge: 1800,
+    assignedTechnician: "Suresh Babu",
+    priority: "HIGH",
+    status: "IN_PROGRESS",
+    deadline: hoursFromNow(1.2),
+    notes: "Steering wheel control coupler verified; reverse camera feed testing remaining.",
+    skus: ["AUD-SNY-XAV3200", "AUD-JBL-STG600", "MAT-7D-SUV"],
   });
 
-  const job2 = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-102",
-      vehicleNumber: "KL-01-BX-9012",
-      customerName: "Ananya Pillai",
-      customerPhone: "+91 94471 67890",
-      carMakeModel: "Mahindra Thar Roxx MX5",
-      accessoriesSummary: "IPH Bi-LED Projector Fog Lamps + 70mai 4K Dual Dashcam",
-      laborCharge: 1500,
-      laborGstRate: 18,
-      assignedTechnician: "Nikhil Das",
-      priority: "HIGH",
-      status: "IN_PROGRESS",
-      deadline: hoursFromNow(-2.5), // Overdue (Red alert!)
-      notes: "Customer requested hardwire parking mode wiring for dashcam.",
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["LGT-IPH-BILED3"].id,
-            itemName: products["LGT-IPH-BILED3"].name,
-            sku: "LGT-IPH-BILED3",
-            quantity: 1,
-            unitPrice: products["LGT-IPH-BILED3"].sellingPrice,
-            gstRate: products["LGT-IPH-BILED3"].gstRate,
-          },
-          {
-            productId: products["SEC-70M-A810"].id,
-            itemName: products["SEC-70M-A810"].name,
-            sku: "SEC-70M-A810",
-            quantity: 1,
-            unitPrice: products["SEC-70M-A810"].sellingPrice,
-            gstRate: products["SEC-70M-A810"].gstRate,
-          },
-        ],
-      },
-    },
+  await seedWorkJob({
+    jobNumber: "JOB-2026-102",
+    vehicleNumber: "KL-01-BX-9012",
+    customerName: "Ananya Pillai",
+    customerPhone: "+91 94471 67890",
+    carMakeModel: "Mahindra Thar Roxx MX5",
+    accessoriesSummary: "IPH Bi-LED Projector Fog Lamps + 70mai 4K Dual Dashcam",
+    laborCharge: 1500,
+    assignedTechnician: "Nikhil Das",
+    priority: "HIGH",
+    status: "IN_PROGRESS",
+    deadline: hoursFromNow(-2.5),
+    notes: "Customer requested hardwire parking mode wiring for dashcam.",
+    skus: ["LGT-IPH-BILED3", "SEC-70M-A810"],
   });
 
-  const job3 = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-103",
-      vehicleNumber: "KL-11-AA-7734",
-      customerName: "Faizal Muhammed",
-      customerPhone: "+91 98462 45901",
-      carMakeModel: "Maruti Swift ZXi 2024",
-      accessoriesSummary: "Airbag PU Seat Covers + Osram LED Headlights + Bosch Horn",
-      laborCharge: 1200,
-      laborGstRate: 18,
-      assignedTechnician: "Rakesh Kumar",
-      priority: "MEDIUM",
-      status: "PENDING",
-      deadline: hoursFromNow(-18), // Overdue Pending
-      notes: "Waiting for bay #2 clearance.",
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["SEAT-AIR-SWIFT"].id,
-            itemName: products["SEAT-AIR-SWIFT"].name,
-            sku: "SEAT-AIR-SWIFT",
-            quantity: 1,
-            unitPrice: products["SEAT-AIR-SWIFT"].sellingPrice,
-            gstRate: products["SEAT-AIR-SWIFT"].gstRate,
-          },
-          {
-            productId: products["LGT-OSR-H4LED"].id,
-            itemName: products["LGT-OSR-H4LED"].name,
-            sku: "LGT-OSR-H4LED",
-            quantity: 1,
-            unitPrice: products["LGT-OSR-H4LED"].sellingPrice,
-            gstRate: products["LGT-OSR-H4LED"].gstRate,
-          },
-          {
-            productId: products["HRN-BOS-SYMP"].id,
-            itemName: products["HRN-BOS-SYMP"].name,
-            sku: "HRN-BOS-SYMP",
-            quantity: 1,
-            unitPrice: products["HRN-BOS-SYMP"].sellingPrice,
-            gstRate: products["HRN-BOS-SYMP"].gstRate,
-          },
-        ],
-      },
-    },
+  await seedWorkJob({
+    jobNumber: "JOB-2026-103",
+    vehicleNumber: "KL-11-AA-7734",
+    customerName: "Faizal Muhammed",
+    customerPhone: "+91 98462 45901",
+    carMakeModel: "Maruti Swift ZXi 2024",
+    accessoriesSummary: "Airbag PU Seat Covers + Osram LED Headlights + Bosch Horn",
+    laborCharge: 1200,
+    assignedTechnician: "Rakesh Kumar",
+    priority: "MEDIUM",
+    status: "PENDING",
+    deadline: hoursFromNow(-18),
+    notes: "Waiting for bay #2 clearance.",
+    skus: ["SEAT-AIR-SWIFT", "LGT-OSR-H4LED", "HRN-BOS-SYMP"],
   });
 
-  const job4 = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-104",
-      vehicleNumber: "KL-07-DK-3319",
-      customerName: "Dr. Pradeep Kurian",
-      customerPhone: "+91 99951 22440",
-      carMakeModel: "Toyota Innova Hycross VX",
-      accessoriesSummary: "GFX TPE Floor & Boot Mats + Garware Nano-Ceramic Sun Film + Ceramic Coating",
-      laborCharge: 2500,
-      laborGstRate: 18,
-      assignedTechnician: "Suresh Babu",
-      priority: "LOW",
-      status: "PENDING",
-      deadline: hoursFromNow(26), // On time (Green!)
-      notes: "Full dust-free detailing bay booked for tomorrow morning.",
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["MAT-GFX-INNOVA"].id,
-            itemName: products["MAT-GFX-INNOVA"].name,
-            sku: "MAT-GFX-INNOVA",
-            quantity: 1,
-            unitPrice: products["MAT-GFX-INNOVA"].sellingPrice,
-            gstRate: products["MAT-GFX-INNOVA"].gstRate,
-          },
-          {
-            productId: products["EXT-GAR-SUNFILM"].id,
-            itemName: products["EXT-GAR-SUNFILM"].name,
-            sku: "EXT-GAR-SUNFILM",
-            quantity: 1,
-            unitPrice: products["EXT-GAR-SUNFILM"].sellingPrice,
-            gstRate: products["EXT-GAR-SUNFILM"].gstRate,
-          },
-          {
-            productId: products["DET-CER-9HPRO"].id,
-            itemName: products["DET-CER-9HPRO"].name,
-            sku: "DET-CER-9HPRO",
-            quantity: 1,
-            unitPrice: products["DET-CER-9HPRO"].sellingPrice,
-            gstRate: products["DET-CER-9HPRO"].gstRate,
-          },
-        ],
-      },
-    },
+  await seedWorkJob({
+    jobNumber: "JOB-2026-104",
+    vehicleNumber: "KL-07-DK-3319",
+    customerName: "Dr. Pradeep Kurian",
+    customerPhone: "+91 99951 22440",
+    carMakeModel: "Toyota Innova Hycross VX",
+    accessoriesSummary: "GFX TPE Floor & Boot Mats + Garware Nano-Ceramic Sun Film + Ceramic Coating",
+    laborCharge: 2500,
+    assignedTechnician: "Suresh Babu",
+    priority: "LOW",
+    status: "PENDING",
+    deadline: hoursFromNow(26),
+    notes: "Full dust-free detailing bay booked for tomorrow morning.",
+    skus: ["MAT-GFX-INNOVA", "EXT-GAR-SUNFILM", "DET-CER-9HPRO"],
   });
 
-  // Completed jobs READY FOR BILLING (unbilled!)
-  const job5Ready = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-105",
-      vehicleNumber: "KL-07-EF-8190",
-      customerName: "Sandeep Warrier",
-      customerPhone: "+91 98477 60123",
-      carMakeModel: "Kia Seltos HTX 2025",
-      accessoriesSummary: "Nappa Diamond Seat Covers + 64-Color Ambient Lighting + 7D Floor Mats",
-      laborCharge: 2200,
-      laborGstRate: 18,
-      assignedTechnician: "Nikhil Das",
-      priority: "HIGH",
-      status: "COMPLETED",
-      deadline: hoursFromNow(-1),
-      completedAt: hoursFromNow(-1.5),
-      notes: "QC passed. Ready for GST billing at accounts desk.",
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["SEAT-NAPA-CRETA"].id,
-            itemName: products["SEAT-NAPA-CRETA"].name,
-            sku: "SEAT-NAPA-CRETA",
-            quantity: 1,
-            unitPrice: products["SEAT-NAPA-CRETA"].sellingPrice,
-            gstRate: products["SEAT-NAPA-CRETA"].gstRate,
-          },
-          {
-            productId: products["LGT-AMB-64C"].id,
-            itemName: products["LGT-AMB-64C"].name,
-            sku: "LGT-AMB-64C",
-            quantity: 1,
-            unitPrice: products["LGT-AMB-64C"].sellingPrice,
-            gstRate: products["LGT-AMB-64C"].gstRate,
-          },
-          {
-            productId: products["MAT-7D-SUV"].id,
-            itemName: products["MAT-7D-SUV"].name,
-            sku: "MAT-7D-SUV",
-            quantity: 1,
-            unitPrice: products["MAT-7D-SUV"].sellingPrice,
-            gstRate: products["MAT-7D-SUV"].gstRate,
-          },
-        ],
-      },
-    },
+  const job5ReadyId = await seedWorkJob({
+    jobNumber: "JOB-2026-105",
+    vehicleNumber: "KL-07-EF-8190",
+    customerName: "Sandeep Warrier",
+    customerPhone: "+91 98477 60123",
+    carMakeModel: "Kia Seltos HTX 2025",
+    accessoriesSummary: "Nappa Diamond Seat Covers + 64-Color Ambient Lighting + 7D Floor Mats",
+    laborCharge: 2200,
+    assignedTechnician: "Nikhil Das",
+    priority: "HIGH",
+    status: "COMPLETED",
+    deadline: hoursFromNow(-1),
+    completedAt: hoursFromNow(-1.5),
+    notes: "QC passed. Ready for GST billing at accounts desk.",
+    skus: ["SEAT-NAPA-CRETA", "LGT-AMB-64C", "MAT-7D-SUV"],
   });
 
-  const job6Ready = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-106",
-      vehicleNumber: "TN-09-CQ-5501",
-      customerName: "Karthik Subramanian",
-      customerPhone: "+91 98401 77420",
-      carMakeModel: "Volkswagen Virtus GT",
-      accessoriesSummary: "Sony AHD 360 Camera Kit + Pioneer Underseat Subwoofer",
-      laborCharge: 2400,
-      laborGstRate: 18,
-      assignedTechnician: "Suresh Babu",
-      priority: "MEDIUM",
-      status: "COMPLETED",
-      deadline: hoursFromNow(1),
-      completedAt: hoursFromNow(-0.5),
-      notes: "Calibration mat alignment completed. Customer coming at 5 PM.",
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["SEC-AHD-CAM360"].id,
-            itemName: products["SEC-AHD-CAM360"].name,
-            sku: "SEC-AHD-CAM360",
-            quantity: 1,
-            unitPrice: products["SEC-AHD-CAM360"].sellingPrice,
-            gstRate: products["SEC-AHD-CAM360"].gstRate,
-          },
-          {
-            productId: products["AUD-PIO-TSWX130"].id,
-            itemName: products["AUD-PIO-TSWX130"].name,
-            sku: "AUD-PIO-TSWX130",
-            quantity: 1,
-            unitPrice: products["AUD-PIO-TSWX130"].sellingPrice,
-            gstRate: products["AUD-PIO-TSWX130"].gstRate,
-          },
-        ],
-      },
-    },
+  await seedWorkJob({
+    jobNumber: "JOB-2026-106",
+    vehicleNumber: "TN-09-CQ-5501",
+    customerName: "Karthik Subramanian",
+    customerPhone: "+91 98401 77420",
+    carMakeModel: "Volkswagen Virtus GT",
+    accessoriesSummary: "Sony AHD 360 Camera Kit + Pioneer Underseat Subwoofer",
+    laborCharge: 2400,
+    assignedTechnician: "Suresh Babu",
+    priority: "MEDIUM",
+    status: "COMPLETED",
+    deadline: hoursFromNow(1),
+    completedAt: hoursFromNow(-0.5),
+    notes: "Calibration mat alignment completed. Customer coming at 5 PM.",
+    skus: ["SEC-AHD-CAM360", "AUD-PIO-TSWX130"],
   });
 
-  // Completed jobs ALREADY BILLED (for historical & today's invoice linkage)
-  const job7Billed = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-098",
-      vehicleNumber: "KL-08-BL-2204",
-      customerName: "Rohan Thomas",
-      customerPhone: "+91 97442 19876",
-      carMakeModel: "Tata Nexon Fearless",
-      accessoriesSummary: "70mai A810 4K Dashcam + Garware Sun Film",
-      laborCharge: 1200,
-      laborGstRate: 18,
-      assignedTechnician: "Rakesh Kumar",
-      priority: "MEDIUM",
-      status: "COMPLETED",
-      deadline: daysAgo(0, 11, 0),
-      completedAt: daysAgo(0, 10, 30),
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["SEC-70M-A810"].id,
-            itemName: products["SEC-70M-A810"].name,
-            sku: "SEC-70M-A810",
-            quantity: 1,
-            unitPrice: products["SEC-70M-A810"].sellingPrice,
-            gstRate: products["SEC-70M-A810"].gstRate,
-          },
-          {
-            productId: products["EXT-GAR-SUNFILM"].id,
-            itemName: products["EXT-GAR-SUNFILM"].name,
-            sku: "EXT-GAR-SUNFILM",
-            quantity: 1,
-            unitPrice: products["EXT-GAR-SUNFILM"].sellingPrice,
-            gstRate: products["EXT-GAR-SUNFILM"].gstRate,
-          },
-        ],
-      },
-    },
+  const job7BilledId = await seedWorkJob({
+    jobNumber: "JOB-2026-098",
+    vehicleNumber: "KL-08-BL-2204",
+    customerName: "Rohan Thomas",
+    customerPhone: "+91 97442 19876",
+    carMakeModel: "Tata Nexon Fearless",
+    accessoriesSummary: "70mai A810 4K Dashcam + Garware Sun Film",
+    laborCharge: 1200,
+    assignedTechnician: "Rakesh Kumar",
+    priority: "MEDIUM",
+    status: "COMPLETED",
+    deadline: daysAgo(0, 11, 0),
+    completedAt: daysAgo(0, 10, 30),
+    skus: ["SEC-70M-A810", "EXT-GAR-SUNFILM"],
   });
 
-  const job8Billed = await prisma.workJob.create({
-    data: {
-      jobNumber: "JOB-2026-095",
-      vehicleNumber: "KL-07-CA-1109",
-      customerName: "Deepak Rajendran",
-      customerPhone: "+91 98955 88321",
-      carMakeModel: "Hyundai i20 Asta",
-      accessoriesSummary: "Osram H4 LED Bulbs + 64-Color Ambient Lighting + Air Freshener",
-      laborCharge: 900,
-      laborGstRate: 18,
-      assignedTechnician: "Nikhil Das",
-      priority: "LOW",
-      status: "COMPLETED",
-      deadline: daysAgo(3, 17, 0),
-      completedAt: daysAgo(3, 16, 15),
-      stockDeducted: true,
-      items: {
-        create: [
-          {
-            productId: products["LGT-OSR-H4LED"].id,
-            itemName: products["LGT-OSR-H4LED"].name,
-            sku: "LGT-OSR-H4LED",
-            quantity: 1,
-            unitPrice: products["LGT-OSR-H4LED"].sellingPrice,
-            gstRate: products["LGT-OSR-H4LED"].gstRate,
-          },
-          {
-            productId: products["LGT-AMB-64C"].id,
-            itemName: products["LGT-AMB-64C"].name,
-            sku: "LGT-AMB-64C",
-            quantity: 1,
-            unitPrice: products["LGT-AMB-64C"].sellingPrice,
-            gstRate: products["LGT-AMB-64C"].gstRate,
-          },
-        ],
-      },
-    },
+  const job8BilledId = await seedWorkJob({
+    jobNumber: "JOB-2026-095",
+    vehicleNumber: "KL-07-CA-1109",
+    customerName: "Deepak Rajendran",
+    customerPhone: "+91 98955 88321",
+    carMakeModel: "Hyundai i20 Asta",
+    accessoriesSummary: "Osram H4 LED Bulbs + 64-Color Ambient Lighting + Air Freshener",
+    laborCharge: 900,
+    assignedTechnician: "Nikhil Das",
+    priority: "LOW",
+    status: "COMPLETED",
+    deadline: daysAgo(3, 17, 0),
+    completedAt: daysAgo(3, 16, 15),
+    skus: ["LGT-OSR-H4LED", "LGT-AMB-64C"],
   });
 
-  // Helper to create invoice + ledger entries cleanly
+  // 4. Invoices + Ledger Entries
   async function createSeedInvoice(input: {
     invoiceNumber: string;
     invoiceDate: Date;
@@ -687,7 +603,7 @@ async function main() {
     taxType: "INTRA_STATE" | "INTER_STATE";
     placeOfSupply: string;
     discount: number;
-    paidAmountOverride?: number; // undefined = fully paid
+    paidAmountOverride?: number;
     paymentMode: "CASH" | "UPI" | "BANK_TRANSFER" | "CREDIT";
     lines: Array<{
       productId?: string | null;
@@ -708,96 +624,104 @@ async function main() {
     const paymentStatus =
       balanceDue <= 0 ? "PAID" : paidAmount > 0 ? "PARTIAL" : "UNPAID";
 
-    const inv = await prisma.invoice.create({
-      data: {
-        invoiceNumber: input.invoiceNumber,
-        invoiceDate: input.invoiceDate,
-        workJobId: input.workJobId ?? null,
-        customerName: input.customerName,
-        customerPhone: input.customerPhone,
-        customerGstin: input.customerGstin ?? null,
-        vehicleNumber: input.vehicleNumber ?? null,
-        carMakeModel: input.carMakeModel ?? null,
-        taxType: input.taxType,
-        placeOfSupply: input.placeOfSupply,
-        subtotal: calc.subtotal,
-        discount: calc.discount,
-        taxableAmount: calc.taxableAmount,
-        cgstAmount: calc.cgstAmount,
-        sgstAmount: calc.sgstAmount,
-        igstAmount: calc.igstAmount,
-        totalGst: calc.totalGst,
-        roundOff: calc.roundOff,
-        grandTotal: calc.grandTotal,
-        paidAmount,
-        balanceDue,
-        paymentStatus,
-        paymentMode: input.paymentMode,
-        createdById: accountant.id,
-        items: {
-          create: calc.items.map((i) => ({
-            productId: i.productId,
-            sku: i.sku,
-            name: i.name,
-            hsnCode: i.hsnCode,
-            quantity: i.quantity,
-            unitPrice: i.unitPrice,
-            gstRate: i.gstRate,
-            taxableValue: i.taxableValue,
-            cgst: i.cgst,
-            sgst: i.sgst,
-            igst: i.igst,
-            total: i.total,
-          })),
-        },
-      },
+    const invRef = db.collection(COLLECTIONS.INVOICES).doc();
+    const embeddedItems: DbInvoiceItem[] = calc.items.map((i) => ({
+      id: db.collection(COLLECTIONS.INVOICES).doc().id,
+      invoiceId: invRef.id,
+      productId: i.productId,
+      sku: i.sku,
+      name: i.name,
+      hsnCode: i.hsnCode,
+      quantity: i.quantity,
+      unitPrice: i.unitPrice,
+      gstRate: i.gstRate,
+      taxableValue: i.taxableValue,
+      cgst: i.cgst,
+      sgst: i.sgst,
+      igst: i.igst,
+      total: i.total,
+    }));
+
+    const batch = db.batch();
+    batch.set(invRef, {
+      invoiceNumber: input.invoiceNumber,
+      invoiceDate: input.invoiceDate,
+      workJobId: input.workJobId ?? null,
+      customerName: input.customerName,
+      customerPhone: input.customerPhone,
+      customerGstin: input.customerGstin ?? null,
+      vehicleNumber: input.vehicleNumber ?? null,
+      carMakeModel: input.carMakeModel ?? null,
+      taxType: input.taxType,
+      placeOfSupply: input.placeOfSupply,
+      subtotal: calc.subtotal,
+      discount: calc.discount,
+      taxableAmount: calc.taxableAmount,
+      cgstAmount: calc.cgstAmount,
+      sgstAmount: calc.sgstAmount,
+      igstAmount: calc.igstAmount,
+      totalGst: calc.totalGst,
+      roundOff: calc.roundOff,
+      grandTotal: calc.grandTotal,
+      paidAmount,
+      balanceDue,
+      paymentStatus,
+      paymentMode: input.paymentMode,
+      notes: null,
+      createdById: accountantRef.id,
+      items: embeddedItems,
+      itemProductIds: Array.from(
+        new Set(
+          embeddedItems
+            .map((i) => i.productId)
+            .filter((pid): pid is string => Boolean(pid))
+        )
+      ),
+      createdAt: input.invoiceDate,
+      updatedAt: input.invoiceDate,
     });
 
-    // Customer Debit (Billed)
-    await prisma.ledgerEntry.create({
-      data: {
+    batch.set(db.collection(COLLECTIONS.LEDGER_ENTRIES).doc(), {
+      entryDate: input.invoiceDate,
+      partyType: "CUSTOMER",
+      partyName: input.customerName,
+      partyPhone: input.customerPhone,
+      entryType: "DEBIT",
+      transactionKind: "INVOICE_BILLED",
+      amount: calc.grandTotal,
+      paymentMode: "CREDIT",
+      reference: input.invoiceNumber,
+      notes: `GST Invoice ${input.invoiceNumber}`,
+      invoiceId: invRef.id,
+      expenseId: null,
+      createdAt: input.invoiceDate,
+    });
+
+    if (paidAmount > 0) {
+      batch.set(db.collection(COLLECTIONS.LEDGER_ENTRIES).doc(), {
         entryDate: input.invoiceDate,
         partyType: "CUSTOMER",
         partyName: input.customerName,
         partyPhone: input.customerPhone,
-        entryType: "DEBIT",
-        transactionKind: "INVOICE_BILLED",
-        amount: calc.grandTotal,
-        paymentMode: "CREDIT",
+        entryType: "CREDIT",
+        transactionKind: "CUSTOMER_PAYMENT",
+        amount: paidAmount,
+        paymentMode: input.paymentMode === "CREDIT" ? "CASH" : input.paymentMode,
         reference: input.invoiceNumber,
-        notes: `GST Invoice ${input.invoiceNumber}`,
-        invoiceId: inv.id,
-      },
-    });
-
-    // Customer Credit (Payment collected)
-    if (paidAmount > 0) {
-      await prisma.ledgerEntry.create({
-        data: {
-          entryDate: input.invoiceDate,
-          partyType: "CUSTOMER",
-          partyName: input.customerName,
-          partyPhone: input.customerPhone,
-          entryType: "CREDIT",
-          transactionKind: "CUSTOMER_PAYMENT",
-          amount: paidAmount,
-          paymentMode: input.paymentMode === "CREDIT" ? "CASH" : input.paymentMode,
-          reference: input.invoiceNumber,
-          notes: `Payment received against ${input.invoiceNumber}`,
-          invoiceId: inv.id,
-        },
+        notes: `Payment received against ${input.invoiceNumber}`,
+        invoiceId: invRef.id,
+        expenseId: null,
+        createdAt: input.invoiceDate,
       });
     }
 
-    return inv;
+    await batch.commit();
   }
 
-  // 4. Seed Invoices (Today + This Month + Past 5 Months for Analytics Charts)
-  // Today's invoices (Cash, UPI, Bank Transfer, Partial Udhaar)
   await createSeedInvoice({
     invoiceNumber: "CZ-2026-0141",
     invoiceDate: daysAgo(0, 10, 45),
-    workJobId: job7Billed.id,
+    workJobId: job7BilledId,
     customerName: "Rohan Thomas",
     customerPhone: "+91 97442 19876",
     vehicleNumber: "KL-08-BL-2204",
@@ -846,7 +770,7 @@ async function main() {
     taxType: "INTRA_STATE",
     placeOfSupply: "Kerala (32)",
     discount: 800,
-    paidAmountOverride: 10000, // Partial payment -> creates Receivable!
+    paidAmountOverride: 10000,
     paymentMode: "BANK_TRANSFER",
     lines: [
       {
@@ -912,11 +836,10 @@ async function main() {
     ],
   });
 
-  // This month earlier invoices (including Unpaid credit invoice + Inter-state IGST invoice)
   await createSeedInvoice({
     invoiceNumber: "CZ-2026-0136",
     invoiceDate: daysAgo(3, 16, 40),
-    workJobId: job8Billed.id,
+    workJobId: job8BilledId,
     customerName: "Deepak Rajendran",
     customerPhone: "+91 98955 88321",
     vehicleNumber: "KL-07-CA-1109",
@@ -963,7 +886,7 @@ async function main() {
     taxType: "INTER_STATE",
     placeOfSupply: "Tamil Nadu (33)",
     discount: 1500,
-    paidAmountOverride: 15000, // Partial Udhaar
+    paidAmountOverride: 15000,
     paymentMode: "BANK_TRANSFER",
     lines: [
       {
@@ -997,7 +920,7 @@ async function main() {
     taxType: "INTRA_STATE",
     placeOfSupply: "Kerala (32)",
     discount: 0,
-    paidAmountOverride: 0, // Unpaid Udhaar!
+    paidAmountOverride: 0,
     paymentMode: "CREDIT",
     lines: [
       {
@@ -1021,7 +944,6 @@ async function main() {
     ],
   });
 
-  // Historical invoices across past 5 months for Revenue vs Expense Analytics
   const historicalMonths = [
     { m: 1, num: "CZ-2026-0118", customer: "Aravind S.", phone: "+91 98460 11101", sku1: "AUD-SNY-XAV3200", qty1: 2, sku2: "MAT-7D-SUV", qty2: 3 },
     { m: 2, num: "CZ-2026-0097", customer: "BlueLine Motors", phone: "+91 98460 22202", sku1: "SEC-70M-A810", qty1: 2, sku2: "SEAT-NAPA-CRETA", qty2: 2 },
@@ -1087,62 +1009,67 @@ async function main() {
     const paymentStatus =
       paidAmount >= totalAmount ? "PAID" : paidAmount > 0 ? "PARTIAL" : "UNPAID";
 
-    const exp = await prisma.expense.create({
-      data: {
-        expenseNumber: input.expenseNumber,
-        expenseDate: input.expenseDate,
-        type: input.type,
-        category: input.category,
-        title: input.title,
-        vendorName: input.vendorName ?? null,
-        billNumber: input.billNumber ?? null,
-        amount: input.amount,
-        gstAmount: input.gstAmount,
-        totalAmount,
-        paidAmount,
-        paymentStatus,
-        paymentMode: input.paymentMode,
-        createdById: accountant.id,
-      },
+    const expRef = db.collection(COLLECTIONS.EXPENSES).doc();
+    const batch = db.batch();
+
+    batch.set(expRef, {
+      expenseNumber: input.expenseNumber,
+      expenseDate: input.expenseDate,
+      type: input.type,
+      category: input.category,
+      title: input.title,
+      vendorName: input.vendorName ?? null,
+      billNumber: input.billNumber ?? null,
+      amount: input.amount,
+      gstAmount: input.gstAmount,
+      totalAmount,
+      paidAmount,
+      paymentStatus,
+      paymentMode: input.paymentMode,
+      notes: null,
+      createdById: accountantRef.id,
+      createdAt: input.expenseDate,
+      updatedAt: input.expenseDate,
     });
 
     if (input.type === "SUPPLIER_PURCHASE" && input.vendorName) {
-      await prisma.ledgerEntry.create({
-        data: {
+      batch.set(db.collection(COLLECTIONS.LEDGER_ENTRIES).doc(), {
+        entryDate: input.expenseDate,
+        partyType: "SUPPLIER",
+        partyName: input.vendorName,
+        partyPhone: null,
+        entryType: "CREDIT",
+        transactionKind: "PURCHASE_BILL",
+        amount: totalAmount,
+        paymentMode: "CREDIT",
+        reference: input.billNumber || input.expenseNumber,
+        notes: input.title,
+        invoiceId: null,
+        expenseId: expRef.id,
+        createdAt: input.expenseDate,
+      });
+      if (paidAmount > 0) {
+        batch.set(db.collection(COLLECTIONS.LEDGER_ENTRIES).doc(), {
           entryDate: input.expenseDate,
           partyType: "SUPPLIER",
           partyName: input.vendorName,
-          entryType: "CREDIT",
-          transactionKind: "PURCHASE_BILL",
-          amount: totalAmount,
-          paymentMode: "CREDIT",
+          partyPhone: null,
+          entryType: "DEBIT",
+          transactionKind: "SUPPLIER_PAYMENT",
+          amount: paidAmount,
+          paymentMode: input.paymentMode === "CREDIT" ? "BANK_TRANSFER" : input.paymentMode,
           reference: input.billNumber || input.expenseNumber,
-          notes: input.title,
-          expenseId: exp.id,
-        },
-      });
-      if (paidAmount > 0) {
-        await prisma.ledgerEntry.create({
-          data: {
-            entryDate: input.expenseDate,
-            partyType: "SUPPLIER",
-            partyName: input.vendorName,
-            entryType: "DEBIT",
-            transactionKind: "SUPPLIER_PAYMENT",
-            amount: paidAmount,
-            paymentMode: input.paymentMode === "CREDIT" ? "BANK_TRANSFER" : input.paymentMode,
-            reference: input.billNumber || input.expenseNumber,
-            notes: `Paid against ${input.billNumber || input.expenseNumber}`,
-            expenseId: exp.id,
-          },
+          notes: `Paid against ${input.billNumber || input.expenseNumber}`,
+          invoiceId: null,
+          expenseId: expRef.id,
+          createdAt: input.expenseDate,
         });
       }
     }
 
-    return exp;
+    await batch.commit();
   }
 
-  // Today's shop expense
   await createSeedExpense({
     expenseNumber: "EXP-2026-081",
     expenseDate: daysAgo(0, 11, 15),
@@ -1155,7 +1082,6 @@ async function main() {
     paymentMode: "CASH",
   });
 
-  // This month's operating expenses & supplier purchase bills
   await createSeedExpense({
     expenseNumber: "EXP-2026-080",
     expenseDate: daysAgo(2, 10, 0),
@@ -1195,7 +1121,6 @@ async function main() {
     paymentMode: "UPI",
   });
 
-  // Supplier Stock Purchase Bills (with Payables due!)
   await createSeedExpense({
     expenseNumber: "EXP-2026-077",
     expenseDate: daysAgo(3, 13, 0),
@@ -1206,7 +1131,7 @@ async function main() {
     billNumber: "KASD/26-27/884",
     amount: 32000,
     gstAmount: 8960,
-    paidAmountOverride: 25000, // Partial -> Payable balance ₹15,960
+    paidAmountOverride: 25000,
     paymentMode: "BANK_TRANSFER",
   });
 
@@ -1220,11 +1145,10 @@ async function main() {
     billNumber: "ALX/INV/1209",
     amount: 18500,
     gstAmount: 3330,
-    paidAmountOverride: 0, // Unpaid -> Payable balance ₹21,830
+    paidAmountOverride: 0,
     paymentMode: "CREDIT",
   });
 
-  // Historical monthly expenses for chart continuity
   const pastExpenses = [
     { m: 1, num: "EXP-2026-065", title: "Showroom Rent & Salaries", cat: "Staff Salary", amt: 42000 },
     { m: 2, num: "EXP-2026-052", title: "Inventory Restock & Rent", cat: "Stock Purchase", amt: 48500 },
@@ -1247,59 +1171,65 @@ async function main() {
     });
   }
 
-  // 6. Seed Audit Logs
-  await prisma.auditLog.createMany({
-    data: [
-      {
-        userId: admin.id,
-        userName: admin.name,
-        userRole: admin.role,
-        action: "WORK_CREATED",
-        entityType: "WorkJob",
-        entityId: job1.id,
-        details: `Created job ${job1.jobNumber} for ${job1.vehicleNumber} (${job1.carMakeModel})`,
-        createdAt: hoursFromNow(-4),
-      },
-      {
-        userId: admin.id,
-        userName: admin.name,
-        userRole: admin.role,
-        action: "WORK_COMPLETED",
-        entityType: "WorkJob",
-        entityId: job5Ready.id,
-        details: `Marked ${job5Ready.jobNumber} (${job5Ready.vehicleNumber}) as COMPLETED`,
-        createdAt: hoursFromNow(-1.5),
-      },
-      {
-        userId: accountant.id,
-        userName: accountant.name,
-        userRole: accountant.role,
-        action: "INVOICE_CREATED",
-        entityType: "Invoice",
-        details: "Generated GST Invoice CZ-2026-0141 for JOB-2026-098 (UPI Paid)",
-        createdAt: hoursFromNow(-2),
-      },
-      {
-        userId: admin.id,
-        userName: admin.name,
-        userRole: admin.role,
-        action: "PRODUCT_STOCK_ALERT",
-        entityType: "Product",
-        details: "4 SKUs are currently at or below low-stock threshold",
-        createdAt: hoursFromNow(-1),
-      },
-    ],
-  });
+  // 6. Initialize sequential counters & audit logs
+  const metaBatch = db.batch();
+  metaBatch.set(db.collection(COLLECTIONS.COUNTERS).doc("workJobs"), { seq: 108, updatedAt: now });
+  metaBatch.set(db.collection(COLLECTIONS.COUNTERS).doc("invoices"), { seq: 154, updatedAt: now });
+  metaBatch.set(db.collection(COLLECTIONS.COUNTERS).doc("expenses"), { seq: 92, updatedAt: now });
 
-  console.log("Seed completed successfully!");
+  const audits = [
+    {
+      userId: adminRef.id,
+      userName: "Arjun Menon",
+      userRole: "ADMIN",
+      action: "WORK_CREATED",
+      entityType: "WorkJob",
+      entityId: job1Id,
+      details: "Created job JOB-2026-101 for KL-07-CZ-4821 (Hyundai Creta SX(O) 2025)",
+      createdAt: hoursFromNow(-4),
+    },
+    {
+      userId: adminRef.id,
+      userName: "Arjun Menon",
+      userRole: "ADMIN",
+      action: "WORK_COMPLETED",
+      entityType: "WorkJob",
+      entityId: job5ReadyId,
+      details: "Marked JOB-2026-105 (KL-07-EF-8190) as COMPLETED",
+      createdAt: hoursFromNow(-1.5),
+    },
+    {
+      userId: accountantRef.id,
+      userName: "Meera Nair",
+      userRole: "ACCOUNTANT",
+      action: "INVOICE_CREATED",
+      entityType: "Invoice",
+      entityId: null,
+      details: "Generated GST Invoice CZ-2026-0141 for JOB-2026-098 (UPI Paid)",
+      createdAt: hoursFromNow(-2),
+    },
+    {
+      userId: adminRef.id,
+      userName: "Arjun Menon",
+      userRole: "ADMIN",
+      action: "PRODUCT_STOCK_ALERT",
+      entityType: "Product",
+      entityId: null,
+      details: "4 SKUs are currently at or below low-stock threshold",
+      createdAt: hoursFromNow(-1),
+    },
+  ];
+
+  for (const a of audits) {
+    metaBatch.set(db.collection(COLLECTIONS.AUDIT_LOGS).doc(), a);
+  }
+  await metaBatch.commit();
+
+  console.log("Cloud Firestore seed completed successfully!");
 }
 
-main()
-  .catch((err) => {
-    console.error("Seed error:", err);
-    process.exit(1);
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
-  });
+main().catch((err) => {
+  console.error("Firestore seed error:", err);
+  process.exit(1);
+});
 

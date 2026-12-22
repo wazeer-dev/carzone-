@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { upsertDailyReconciliation } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import { round2 } from "@/lib/gst";
@@ -31,31 +31,17 @@ export async function POST(request: Request) {
   const variance = round2(d.physicalCash - d.systemCash);
   const status = Math.abs(variance) < 1 ? "RECONCILED" : "DISCREPANCY";
 
-  const record = await prisma.dailyReconciliation.upsert({
-    where: { dateKey: d.dateKey },
-    update: {
-      systemCash: d.systemCash,
-      systemUpi: d.systemUpi,
-      systemBank: d.systemBank,
-      physicalCash: d.physicalCash,
-      variance,
-      status,
-      notes: d.notes?.trim() || null,
-      reconciledById: auth.user.id,
-      reconciledByName: auth.user.name,
-    },
-    create: {
-      dateKey: d.dateKey,
-      systemCash: d.systemCash,
-      systemUpi: d.systemUpi,
-      systemBank: d.systemBank,
-      physicalCash: d.physicalCash,
-      variance,
-      status,
-      notes: d.notes?.trim() || null,
-      reconciledById: auth.user.id,
-      reconciledByName: auth.user.name,
-    },
+  const record = await upsertDailyReconciliation({
+    dateKey: d.dateKey,
+    systemCash: d.systemCash,
+    systemUpi: d.systemUpi,
+    systemBank: d.systemBank,
+    physicalCash: d.physicalCash,
+    variance,
+    status,
+    notes: d.notes?.trim() || null,
+    reconciledById: auth.user.id,
+    reconciledByName: auth.user.name,
   });
 
   await logAudit({

@@ -1,0 +1,304 @@
+rules_version = '2';
+
+// =============================================================================
+// CarZone Pro — Cloud Firestore Security Rules (Project: carzone-581b6)
+// =============================================================================
+//
+// Security Architecture:
+//   This Next.js App Router application accesses Cloud Firestore EXCLUSIVELY
+//   from server-side API routes and Server Components via the Firebase Admin SDK
+//   (`firebase-admin` in `src/lib/firebase-admin.ts`).
+//
+//   Authentication & Role-Based Access Control (`ADMIN` vs `ACCOUNTANT`) are
+//   enforced on the server using HTTP-only HMAC-signed JWT cookies (`src/lib/auth.ts`)
+//   verified against active staff records, plus Zod schema validation and
+//   atomic Firestore transactions (`src/lib/db/*`).
+//
+//   Because `firebase-admin` authenticates with Google Service Account IAM
+//   credentials and bypasses Firestore Security Rules, ALL direct browser or
+//   client SDK access (`get`, `list`, `create`, `update`, `delete`) across every
+//   collection and nested subcollection MUST be unconditionally denied (`if false`).
+//   This prevents any unauthenticated or forged client SDK request from:
+//     - Reading staff `passwordHash`, `email`, or `phone` fields (`users`)
+//     - Reading confidential `purchasePrice` / `supplierName` fields (`products`)
+//     - Bypassing Admin-only selling/purchase pricing rules (`products`)
+//     - Reading/tampering with customer PII, GST invoices, expenses, or ledgers
+//     - Altering immutable security `auditLogs` or sequence `counters`
+//
+// =============================================================================
+// Assumed Data Model (Server-Managed via firebase-admin)
+// =============================================================================
+//
+// Collection: users
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - name: string (required, 2-100 chars)
+//   - email: string (required, lowercase unique email, PII)
+//   - phone: string | null (optional, PII)
+//   - passwordHash: string (required, bcrypt hash - strictly server-only)
+//   - role: string (required, 'ADMIN' | 'ACCOUNTANT')
+//   - isActive: bool (required)
+//   - lastLoginAt: timestamp | null (optional)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: products
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - sku: string (required, uppercase unique SKU)
+//   - name: string (required)
+//   - category: string (required)
+//   - compatibleModels: string (required)
+//   - hsnCode: string (required, default '8708')
+//   - purchasePrice: number (required, >= 0, confidential Admin-only cost)
+//   - sellingPrice: number (required, >= 0, Admin-only pricing authority)
+//   - gstRate: number (required, 5 | 12 | 18 | 28)
+//   - stock: int (required, >= 0)
+//   - lowStockThreshold: int (required, >= 0)
+//   - unit: string (required, uppercase, e.g. 'PCS', 'SET', 'PAIR', 'KIT')
+//   - supplierName: string | null (optional)
+//   - isActive: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: workJobs
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - jobNumber: string (required, immutable, e.g. 'JOB-2026-101')
+//   - vehicleNumber: string (required, uppercase, PII)
+//   - customerName: string (required, PII)
+//   - customerPhone: string (required, PII)
+//   - carMakeModel: string (required)
+//   - accessoriesSummary: string (required)
+//   - laborCharge: number (required, >= 0)
+//   - laborGstRate: number (required, 0-28)
+//   - assignedTechnician: string (required)
+//   - assignedStaffId: string | null (optional, reserved)
+//   - priority: string (required, 'LOW' | 'MEDIUM' | 'HIGH')
+//   - status: string (required, 'PENDING' | 'IN_PROGRESS' | 'COMPLETED')
+//   - deadline: timestamp (required)
+//   - completedAt: timestamp | null (optional)
+//   - notes: string | null (optional)
+//   - stockDeducted: bool (required)
+//   - items: list<map> (required, embedded work job line items)
+//   - itemProductIds: list<string> (required, referenced product IDs)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: invoices
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - invoiceNumber: string (required, immutable, e.g. 'CZ-2026-0141')
+//   - invoiceDate: timestamp (required)
+//   - workJobId: string | null (optional, linked workJobs document ID)
+//   - customerName: string (required, PII)
+//   - customerPhone: string (required, PII)
+//   - customerGstin: string | null (optional, uppercase GSTIN)
+//   - vehicleNumber: string | null (optional, uppercase)
+//   - carMakeModel: string | null (optional)
+//   - taxType: string (required, 'INTRA_STATE' | 'INTER_STATE')
+//   - placeOfSupply: string (required)
+//   - subtotal: number (required)
+//   - discount: number (required, >= 0)
+//   - taxableAmount: number (required)
+//   - cgstAmount: number (required)
+//   - sgstAmount: number (required)
+//   - igstAmount: number (required)
+//   - totalGst: number (required)
+//   - roundOff: number (required)
+//   - grandTotal: number (required, > 0)
+//   - paidAmount: number (required, >= 0)
+//   - balanceDue: number (required, >= 0)
+//   - paymentStatus: string (required, 'PAID' | 'PARTIAL' | 'UNPAID')
+//   - paymentMode: string (required, 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CREDIT')
+//   - notes: string | null (optional)
+//   - createdById: string | null (optional, creator user ID)
+//   - items: list<map> (required, embedded GST invoice line items)
+//   - itemProductIds: list<string> (required, referenced product IDs)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: expenses
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - expenseNumber: string (required, immutable, e.g. 'EXP-2026-081')
+//   - expenseDate: timestamp (required)
+//   - type: string (required, 'SHOP_EXPENSE' | 'SUPPLIER_PURCHASE')
+//   - category: string (required)
+//   - title: string (required)
+//   - vendorName: string | null (optional)
+//   - billNumber: string | null (optional)
+//   - amount: number (required, > 0)
+//   - gstAmount: number (required, >= 0)
+//   - totalAmount: number (required, > 0)
+//   - paidAmount: number (required, >= 0)
+//   - paymentStatus: string (required, 'PAID' | 'PARTIAL' | 'UNPAID')
+//   - paymentMode: string (required, 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CREDIT')
+//   - notes: string | null (optional)
+//   - createdById: string | null (optional, creator user ID)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: ledgerEntries
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - entryDate: timestamp (required)
+//   - partyType: string (required, 'CUSTOMER' | 'SUPPLIER')
+//   - partyName: string (required, PII for customers)
+//   - partyPhone: string | null (optional, PII)
+//   - entryType: string (required, 'DEBIT' | 'CREDIT')
+//   - transactionKind: string (required, 'INVOICE_BILLED' | 'CUSTOMER_PAYMENT' | 'PURCHASE_BILL' | 'SUPPLIER_PAYMENT' | 'OPENING_BALANCE')
+//   - amount: number (required, > 0)
+//   - paymentMode: string (required, 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CREDIT')
+//   - reference: string | null (optional)
+//   - notes: string | null (optional)
+//   - invoiceId: string | null (optional)
+//   - expenseId: string | null (optional)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: auditLogs
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - userId: string | null (optional)
+//   - userName: string (required)
+//   - userRole: string (required, 'ADMIN' | 'ACCOUNTANT' | 'SYSTEM')
+//   - action: string (required)
+//   - entityType: string (required)
+//   - entityId: string | null (optional)
+//   - details: string (required)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: dailyReconciliations
+// Document ID: YYYY-MM-DD (IST dateKey)
+// Fields:
+//   - dateKey: string (required, matches YYYY-MM-DD document ID)
+//   - systemCash: number (required)
+//   - systemUpi: number (required)
+//   - systemBank: number (required)
+//   - physicalCash: number (required, >= 0)
+//   - variance: number (required)
+//   - status: string (required, 'RECONCILED' | 'DISCREPANCY')
+//   - notes: string | null (optional)
+//   - reconciledById: string | null (optional)
+//   - reconciledByName: string | null (optional)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: counters
+// Document ID: 'workJobs' | 'invoices' | 'expenses'
+// Fields:
+//   - seq: int (required, >= 0)
+//   - updatedAt: timestamp (required)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Staff Accounts (Contains bcrypt passwordHash, email, phone, and role)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Product Catalog (Contains confidential purchasePrice & Admin-only pricing)
+    // -------------------------------------------------------------------------
+    match /products/{productId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Workshop Fitment Jobs (Contains customer PII & stock deduction state)
+    // -------------------------------------------------------------------------
+    match /workJobs/{workJobId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // GST Tax Invoices (Contains customer PII, GSTIN, & financial totals)
+    // -------------------------------------------------------------------------
+    match /invoices/{invoiceId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shop Expenses & Supplier Purchases
+    // -------------------------------------------------------------------------
+    match /expenses/{expenseId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Customer Udhaar & Supplier Khata Ledger Entries
+    // -------------------------------------------------------------------------
+    match /ledgerEntries/{entryId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Security & Activity Audit Trail
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Daily Cash Drawer Handover Reconciliations (Keyed by YYYY-MM-DD)
+    // -------------------------------------------------------------------------
+    match /dailyReconciliations/{dateKey} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Transactional Document Number Sequence Counters
+    // -------------------------------------------------------------------------
+    match /counters/{counterKey} {
+      allow read, write: if false;
+
+      match /{subpath=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Default Deny Fallback for Any Unlisted Collection or Nested Path
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

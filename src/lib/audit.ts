@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/prisma";
+import { createAuditLog } from "@/lib/db";
 import type { SessionUser } from "@/types";
 
 export async function logAudit(params: {
@@ -9,16 +9,14 @@ export async function logAudit(params: {
   details: string;
 }) {
   try {
-    await prisma.auditLog.create({
-      data: {
-        userId: params.user?.id ?? null,
-        userName: params.user?.name ?? "System",
-        userRole: params.user?.role ?? "SYSTEM",
-        action: params.action,
-        entityType: params.entityType,
-        entityId: params.entityId ?? null,
-        details: params.details,
-      },
+    await createAuditLog({
+      userId: params.user?.id ?? null,
+      userName: params.user?.name ?? "System",
+      userRole: params.user?.role ?? "SYSTEM",
+      action: params.action,
+      entityType: params.entityType,
+      entityId: params.entityId ?? null,
+      details: params.details,
     });
   } catch (err) {
     // Non-fatal audit error logging

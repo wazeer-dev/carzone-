@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import {
+  createOrReactivateProduct,
+  getErrorStatusAndMessage,
+  listProducts,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
@@ -25,10 +29,7 @@ export async function GET() {
   const auth = await requireApiRole(["ACCOUNTANT", "ADMIN"]);
   if ("error" in auth) return auth.error;
 
-  const products = await prisma.product.findMany({
-    where: { isActive: true },
-    orderBy: [{ name: "asc" }],
-  });
+  const products = await listProducts(true);
 
   // Hide purchase cost from Accountant role; expose full object to Admin
   const sanitized =
@@ -74,53 +75,23 @@ export async function POST(request: Request) {
       );
     }
 
-    const sku = d.sku.trim().toUpperCase();
-    const dup = await prisma.product.findUnique({ where: { sku } });
-    if (dup && dup.isActive) {
-      return NextResponse.json(
-        { error: `SKU "${sku}" already exists in catalog` },
-        { status: 409 }
-      );
-    }
-
     const finalPurchasePrice = auth.user.role === "ADMIN" ? d.purchasePrice : 0;
     const finalSellingPrice = auth.user.role === "ADMIN" ? d.sellingPrice : 0;
 
-    const product = dup
-      ? await prisma.product.update({
-          where: { id: dup.id },
-          data: {
-            sku,
-            name: d.name.trim(),
-            category: d.category.trim(),
-            compatibleModels: d.compatibleModels.trim(),
-            hsnCode: d.hsnCode.trim() || "8708",
-            purchasePrice: finalPurchasePrice,
-            sellingPrice: finalSellingPrice,
-            gstRate: d.gstRate,
-            stock: d.stock,
-            lowStockThreshold: d.lowStockThreshold,
-            unit: d.unit.trim().toUpperCase(),
-            supplierName: d.supplierName?.trim() || null,
-            isActive: true,
-          },
-        })
-      : await prisma.product.create({
-          data: {
-            sku,
-            name: d.name.trim(),
-            category: d.category.trim(),
-            compatibleModels: d.compatibleModels.trim(),
-            hsnCode: d.hsnCode.trim() || "8708",
-            purchasePrice: finalPurchasePrice,
-            sellingPrice: finalSellingPrice,
-            gstRate: d.gstRate,
-            stock: d.stock,
-            lowStockThreshold: d.lowStockThreshold,
-            unit: d.unit.trim().toUpperCase(),
-            supplierName: d.supplierName?.trim() || null,
-          },
-        });
+    const product = await createOrReactivateProduct({
+      sku: d.sku,
+      name: d.name,
+      category: d.category,
+      compatibleModels: d.compatibleModels,
+      hsnCode: d.hsnCode,
+      purchasePrice: finalPurchasePrice,
+      sellingPrice: finalSellingPrice,
+      gstRate: d.gstRate,
+      stock: d.stock,
+      lowStockThreshold: d.lowStockThreshold,
+      unit: d.unit,
+      supplierName: d.supplierName ?? null,
+    });
 
     await logAudit({
       user: auth.user,
@@ -142,8 +113,13 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ product: responseProduct }, { status: 201 });
   } catch (err) {
-    console.error("Accounts create product error:", err);
-    return NextResponse.json({ error: "Failed to save product" }, { status: 500 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to save product",
+      500
+    );
+    if (status >= 500) console.error("Accounts create product error:", err);
+    return NextResponse.json({ error: message }, { status });
   }
 }
 

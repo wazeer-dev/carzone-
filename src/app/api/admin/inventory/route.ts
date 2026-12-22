@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import {
+  createOrReactivateProduct,
+  getErrorStatusAndMessage,
+  listProducts,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
@@ -31,10 +35,7 @@ export async function GET(request: Request) {
   const category = searchParams.get("category") || "ALL";
   const stockFilter = searchParams.get("stockFilter") || "ALL";
 
-  const products = await prisma.product.findMany({
-    where: { isActive: true },
-    orderBy: [{ name: "asc" }],
-  });
+  const products = await listProducts(true);
 
   const filtered = products.filter((p) => {
     if (category !== "ALL" && p.category !== category) return false;
@@ -75,33 +76,20 @@ export async function POST(request: Request) {
     const d = parsed.data;
     const sku = d.sku.trim().toUpperCase();
 
-    const dup = await prisma.product.findUnique({ where: { sku } });
-    if (dup && dup.isActive) {
-      return NextResponse.json(
-        { error: `SKU "${sku}" already exists in catalog` },
-        { status: 409 }
-      );
-    }
-
-    const product = dup
-      ? await prisma.product.update({
-          where: { id: dup.id },
-          data: {
-            ...d,
-            sku,
-            unit: d.unit.trim().toUpperCase(),
-            supplierName: d.supplierName?.trim() || null,
-            isActive: true,
-          },
-        })
-      : await prisma.product.create({
-          data: {
-            ...d,
-            sku,
-            unit: d.unit.trim().toUpperCase(),
-            supplierName: d.supplierName?.trim() || null,
-          },
-        });
+    const product = await createOrReactivateProduct({
+      sku,
+      name: d.name,
+      category: d.category,
+      compatibleModels: d.compatibleModels,
+      hsnCode: d.hsnCode,
+      purchasePrice: d.purchasePrice,
+      sellingPrice: d.sellingPrice,
+      gstRate: d.gstRate,
+      stock: d.stock,
+      lowStockThreshold: d.lowStockThreshold,
+      unit: d.unit,
+      supplierName: d.supplierName ?? null,
+    });
 
     await logAudit({
       user: auth.user,
@@ -113,8 +101,13 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ product }, { status: 201 });
   } catch (err) {
-    console.error("Create product error:", err);
-    return NextResponse.json({ error: "Failed to save product" }, { status: 500 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to save product",
+      500
+    );
+    if (status >= 500) console.error("Create product error:", err);
+    return NextResponse.json({ error: message }, { status });
   }
 }
 

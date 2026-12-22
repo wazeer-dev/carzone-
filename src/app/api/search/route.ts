@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { listInvoices, listProducts, listWorkJobs } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 
 export async function GET(request: Request) {
@@ -11,6 +11,7 @@ export async function GET(request: Request) {
   if (q.length < 2) {
     return NextResponse.json({ results: [] });
   }
+  const needle = q.toLowerCase();
 
   const results: Array<{
     type: string;
@@ -19,43 +20,35 @@ export async function GET(request: Request) {
     href: string;
   }> = [];
 
-  const [invoices, products, works] = await Promise.all([
-    prisma.invoice.findMany({
-      where: {
-        OR: [
-          { invoiceNumber: { contains: q } },
-          { customerName: { contains: q } },
-          { vehicleNumber: { contains: q } },
-        ],
-      },
-      take: 4,
-      orderBy: { invoiceDate: "desc" },
-    }),
-    prisma.product.findMany({
-      where: {
-        isActive: true,
-        OR: [
-          { sku: { contains: q } },
-          { name: { contains: q } },
-          { compatibleModels: { contains: q } },
-        ],
-      },
-      take: 4,
-    }),
+  const [allInvoices, allProducts, allWorks] = await Promise.all([
+    listInvoices("desc"),
+    listProducts(true),
     auth.user.role === "ADMIN"
-      ? prisma.workJob.findMany({
-          where: {
-            OR: [
-              { jobNumber: { contains: q } },
-              { vehicleNumber: { contains: q } },
-              { customerName: { contains: q } },
-            ],
-          },
-          take: 4,
-          orderBy: { createdAt: "desc" },
-        })
+      ? listWorkJobs({ orderByField: "createdAt" })
       : Promise.resolve([]),
   ]);
+
+  const works = allWorks
+    .filter((w) =>
+      `${w.jobNumber} ${w.vehicleNumber} ${w.customerName}`
+        .toLowerCase()
+        .includes(needle)
+    )
+    .slice(0, 4);
+
+  const invoices = allInvoices
+    .filter((inv) =>
+      `${inv.invoiceNumber} ${inv.customerName} ${inv.vehicleNumber ?? ""}`
+        .toLowerCase()
+        .includes(needle)
+    )
+    .slice(0, 4);
+
+  const products = allProducts
+    .filter((p) =>
+      `${p.sku} ${p.name} ${p.compatibleModels}`.toLowerCase().includes(needle)
+    )
+    .slice(0, 4);
 
   for (const w of works) {
     results.push({

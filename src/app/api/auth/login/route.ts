@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { getUserByEmail, updateUser } from "@/lib/db";
 import { verifyPassword } from "@/lib/password";
 import { getCookieOptions, signSessionToken } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
@@ -23,7 +23,7 @@ export async function POST(request: Request) {
     }
 
     const email = parsed.data.email.trim().toLowerCase();
-    const user = await prisma.user.findUnique({ where: { email } });
+    const user = await getUserByEmail(email);
 
     if (!user || !user.isActive) {
       return NextResponse.json(
@@ -47,10 +47,7 @@ export async function POST(request: Request) {
       );
     }
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    });
+    await updateUser(user.id, { lastLoginAt: new Date() });
 
     const sessionUser = {
       id: user.id,

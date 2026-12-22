@@ -1,7 +1,9 @@
 import React from "react";
 import { notFound } from "next/navigation";
-import { prisma } from "@/lib/prisma";
+import { getInvoiceById } from "@/lib/db";
 import { PrintableInvoice } from "@/components/accounts/PrintableInvoice";
+
+export const dynamic = "force-dynamic";
 
 export default async function PrintInvoicePage({
   params,
@@ -10,13 +12,7 @@ export default async function PrintInvoicePage({
 }) {
   const { id } = await params;
 
-  const invoice = await prisma.invoice.findUnique({
-    where: { id },
-    include: {
-      items: true,
-      workJob: { select: { jobNumber: true, assignedTechnician: true } },
-    },
-  });
+  const invoice = await getInvoiceById(id);
 
   if (!invoice) {
     notFound();

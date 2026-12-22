@@ -1,6 +1,14 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import {
+  getDailyReconciliation,
+  getErrorStatusAndMessage,
+  getOpenInvoices,
+  getOpenSupplierBills,
+  getShopExpenses,
+  listLedgerEntries,
+  postLedgerAction,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import { round2 } from "@/lib/gst";
@@ -29,27 +37,11 @@ export async function GET(request: Request) {
 
   const [entries, openInvoices, openSupplierBills, expenses, reconciliation] =
     await Promise.all([
-      prisma.ledgerEntry.findMany({
-        orderBy: { entryDate: "desc" },
-      }),
-      prisma.invoice.findMany({
-        where: { balanceDue: { gt: 0 } },
-        orderBy: { invoiceDate: "asc" },
-      }),
-      prisma.expense.findMany({
-        where: {
-          type: "SUPPLIER_PURCHASE",
-          paymentStatus: { in: ["UNPAID", "PARTIAL"] },
-        },
-        orderBy: { expenseDate: "asc" },
-      }),
-      prisma.expense.findMany({
-        where: { type: "SHOP_EXPENSE" },
-        orderBy: { expenseDate: "desc" },
-      }),
-      prisma.dailyReconciliation.findUnique({
-        where: { dateKey },
-      }),
+      listLedgerEntries(),
+      getOpenInvoices(),
+      getOpenSupplierBills(),
+      getShopExpenses(),
+      getDailyReconciliation(dateKey),
     ]);
 
   // Aggregate Customers
@@ -218,150 +210,7 @@ export async function POST(request: Request) {
     }
 
     const d = parsed.data;
-    const payAmount = round2(d.amount);
-
-    const result = await prisma.$transaction(async (tx) => {
-      if (d.action === "SETTLE_CUSTOMER") {
-        // Settle specific invoice or apply FIFO across customer's open invoices
-        let remaining = payAmount;
-        const targetInvoices = d.invoiceId
-          ? await tx.invoice.findMany({ where: { id: d.invoiceId } })
-          : await tx.invoice.findMany({
-              where: { balanceDue: { gt: 0 } },
-              orderBy: { invoiceDate: "asc" },
-            });
-
-        const matchingInvoices = targetInvoices.filter(
-          (i) =>
-            i.customerName.trim().toLowerCase() === d.partyName.trim().toLowerCase() &&
-            i.balanceDue > 0
-        );
-
-        let firstInvoiceId: string | null = null;
-        let firstRef: string | null = d.reference ?? null;
-
-        for (const inv of matchingInvoices) {
-          if (remaining <= 0) break;
-          const apply = round2(Math.min(remaining, inv.balanceDue));
-          const newPaid = round2(inv.paidAmount + apply);
-          const newBalance = round2(Math.max(0, inv.grandTotal - newPaid));
-          const newStatus = newBalance <= 0 ? "PAID" : "PARTIAL";
-
-          await tx.invoice.update({
-            where: { id: inv.id },
-            data: {
-              paidAmount: newPaid,
-              balanceDue: newBalance,
-              paymentStatus: newStatus,
-              paymentMode: d.paymentMode,
-            },
-          });
-
-          if (!firstInvoiceId) {
-            firstInvoiceId = inv.id;
-            if (!firstRef) firstRef = inv.invoiceNumber;
-          }
-          remaining = round2(remaining - apply);
-        }
-
-        return tx.ledgerEntry.create({
-          data: {
-            entryDate: new Date(),
-            partyType: "CUSTOMER",
-            partyName: d.partyName.trim(),
-            partyPhone: d.partyPhone?.trim() || null,
-            entryType: "CREDIT",
-            transactionKind: "CUSTOMER_PAYMENT",
-            amount: payAmount,
-            paymentMode: d.paymentMode === "CREDIT" ? "CASH" : d.paymentMode,
-            reference: firstRef || "UDHAAR-SETTLEMENT",
-            notes: d.notes?.trim() || `Customer credit payment received`,
-            invoiceId: firstInvoiceId,
-          },
-        });
-      }
-
-      if (d.action === "SETTLE_SUPPLIER") {
-        // Apply FIFO to unpaid/partial supplier purchase bills
-        let remaining = payAmount;
-        const openBills = d.expenseId
-          ? await tx.expense.findMany({ where: { id: d.expenseId } })
-          : await tx.expense.findMany({
-              where: {
-                type: "SUPPLIER_PURCHASE",
-                paymentStatus: { in: ["UNPAID", "PARTIAL"] },
-              },
-              orderBy: { expenseDate: "asc" },
-            });
-
-        const matchingBills = openBills.filter(
-          (b) =>
-            (b.vendorName ?? "").trim().toLowerCase() ===
-            d.partyName.trim().toLowerCase()
-        );
-
-        let firstExpenseId: string | null = null;
-        let firstRef: string | null = d.reference ?? null;
-
-        for (const bill of matchingBills) {
-          if (remaining <= 0) break;
-          const due = round2(Math.max(0, bill.totalAmount - bill.paidAmount));
-          if (due <= 0) continue;
-          const apply = round2(Math.min(remaining, due));
-          const newPaid = round2(bill.paidAmount + apply);
-          const newStatus = newPaid >= bill.totalAmount ? "PAID" : "PARTIAL";
-
-          await tx.expense.update({
-            where: { id: bill.id },
-            data: {
-              paidAmount: newPaid,
-              paymentStatus: newStatus,
-            },
-          });
-
-          if (!firstExpenseId) {
-            firstExpenseId = bill.id;
-            if (!firstRef) firstRef = bill.billNumber || bill.expenseNumber;
-          }
-          remaining = round2(remaining - apply);
-        }
-
-        return tx.ledgerEntry.create({
-          data: {
-            entryDate: new Date(),
-            partyType: "SUPPLIER",
-            partyName: d.partyName.trim(),
-            partyPhone: d.partyPhone?.trim() || null,
-            entryType: "DEBIT",
-            transactionKind: "SUPPLIER_PAYMENT",
-            amount: payAmount,
-            paymentMode: d.paymentMode === "CREDIT" ? "BANK_TRANSFER" : d.paymentMode,
-            reference: firstRef || "SUPPLIER-PAYOUT",
-            notes: d.notes?.trim() || `Paid to supplier ${d.partyName.trim()}`,
-            expenseId: firstExpenseId,
-          },
-        });
-      }
-
-      // MANUAL_ENTRY (Opening balance / manual debit or credit)
-      const partyType = d.partyType ?? "CUSTOMER";
-      const entryType = d.entryType ?? (partyType === "CUSTOMER" ? "DEBIT" : "CREDIT");
-
-      return tx.ledgerEntry.create({
-        data: {
-          entryDate: new Date(),
-          partyType,
-          partyName: d.partyName.trim(),
-          partyPhone: d.partyPhone?.trim() || null,
-          entryType,
-          transactionKind: "OPENING_BALANCE",
-          amount: payAmount,
-          paymentMode: d.paymentMode,
-          reference: d.reference?.trim() || "MANUAL-ENTRY",
-          notes: d.notes?.trim() || "Manual ledger adjustment",
-        },
-      });
-    });
+    const result = await postLedgerAction(d);
 
     await logAudit({
       user: auth.user,
@@ -373,8 +222,11 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ entry: result }, { status: 201 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to save ledger entry";
-    return NextResponse.json({ error: message }, { status: 400 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to save ledger entry"
+    );
+    return NextResponse.json({ error: message }, { status });
   }
 }
 

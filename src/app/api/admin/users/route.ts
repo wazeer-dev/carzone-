@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import {
+  createUser,
+  getErrorStatusAndMessage,
+  listAuditLogs,
+  listUsers,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { hashPassword } from "@/lib/password";
 import { logAudit } from "@/lib/audit";
@@ -18,23 +23,8 @@ export async function GET() {
   if ("error" in auth) return auth.error;
 
   const [users, auditLogs] = await Promise.all([
-    prisma.user.findMany({
-      orderBy: [{ role: "asc" }, { createdAt: "desc" }],
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        isActive: true,
-        lastLoginAt: true,
-        createdAt: true,
-      },
-    }),
-    prisma.auditLog.findMany({
-      orderBy: { createdAt: "desc" },
-      take: 100,
-    }),
+    listUsers(),
+    listAuditLogs(100),
   ]);
 
   return NextResponse.json({ users, auditLogs });
@@ -55,34 +45,14 @@ export async function POST(request: Request) {
     }
 
     const email = parsed.data.email.trim().toLowerCase();
-    const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing) {
-      return NextResponse.json(
-        { error: `An account with email ${email} already exists` },
-        { status: 409 }
-      );
-    }
-
     const passwordHash = await hashPassword(parsed.data.password);
-    const created = await prisma.user.create({
-      data: {
-        name: parsed.data.name.trim(),
-        email,
-        phone: parsed.data.phone?.trim() || null,
-        passwordHash,
-        role: parsed.data.role,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        isActive: true,
-        lastLoginAt: true,
-        createdAt: true,
-      },
+    const created = await createUser({
+      name: parsed.data.name,
+      email,
+      phone: parsed.data.phone ?? null,
+      passwordHash,
+      role: parsed.data.role,
+      isActive: true,
     });
 
     await logAudit({
@@ -95,8 +65,13 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ user: created }, { status: 201 });
   } catch (err) {
-    console.error("Create user error:", err);
-    return NextResponse.json({ error: "Failed to create user" }, { status: 500 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to create user",
+      500
+    );
+    if (status >= 500) console.error("Create user error:", err);
+    return NextResponse.json({ error: message }, { status });
   }
 }
 

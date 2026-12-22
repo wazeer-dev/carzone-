@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { deleteExpense, getErrorStatusAndMessage } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
@@ -11,24 +11,24 @@ export async function DELETE(
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;
-  const existing = await prisma.expense.findUnique({ where: { id } });
-  if (!existing) {
-    return NextResponse.json({ error: "Expense record not found" }, { status: 404 });
+  try {
+    const existing = await deleteExpense(id);
+
+    await logAudit({
+      user: auth.user,
+      action: "EXPENSE_DELETED",
+      entityType: "Expense",
+      entityId: id,
+      details: `Deleted expense ${existing.expenseNumber} (${existing.title})`,
+    });
+
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to delete expense"
+    );
+    return NextResponse.json({ error: message }, { status });
   }
-
-  await prisma.$transaction(async (tx) => {
-    await tx.ledgerEntry.deleteMany({ where: { expenseId: id } });
-    await tx.expense.delete({ where: { id } });
-  });
-
-  await logAudit({
-    user: auth.user,
-    action: "EXPENSE_DELETED",
-    entityType: "Expense",
-    entityId: id,
-    details: `Deleted expense ${existing.expenseNumber} (${existing.title})`,
-  });
-
-  return NextResponse.json({ ok: true });
 }
 

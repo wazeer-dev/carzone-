@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import {
+  getErrorStatusAndMessage,
+  getProductById,
+  updateProductById,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
@@ -32,7 +36,7 @@ export async function PATCH(
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;
-  const existing = await prisma.product.findUnique({ where: { id } });
+  const existing = await getProductById(id);
   if (!existing || !existing.isActive) {
     return NextResponse.json({ error: "Product not found" }, { status: 404 });
   }
@@ -59,55 +63,47 @@ export async function PATCH(
   }
 
   const d = parsed.data;
-  const normalizedSku = d.sku ? d.sku.trim().toUpperCase() : undefined;
-  if (normalizedSku && normalizedSku !== existing.sku) {
-    const conflict = await prisma.product.findUnique({
-      where: { sku: normalizedSku },
+  try {
+    const updated = await updateProductById(
+      id,
+      {
+        sku: d.sku,
+        name: d.name,
+        category: d.category,
+        compatibleModels: d.compatibleModels,
+        hsnCode: d.hsnCode,
+        gstRate: d.gstRate,
+        stock: d.stock,
+        lowStockThreshold: d.lowStockThreshold,
+        unit: d.unit,
+        supplierName: d.supplierName,
+        ...(auth.user.role === "ADMIN"
+          ? {
+              purchasePrice: d.purchasePrice,
+              sellingPrice: d.sellingPrice,
+            }
+          : {}),
+      },
+      { requireActive: true }
+    );
+
+    await logAudit({
+      user: auth.user,
+      action: "PRODUCT_UPDATED",
+      entityType: "Product",
+      entityId: updated.id,
+      details: `${auth.user.role} updated ${updated.sku} — ${updated.name} (Stock: ${updated.stock})`,
     });
-    if (conflict) {
-      return NextResponse.json(
-        { error: `SKU "${normalizedSku}" already exists` },
-        { status: 409 }
-      );
-    }
+
+    const responseProduct =
+      auth.user.role === "ADMIN"
+        ? updated
+        : (({ purchasePrice: _cost, ...rest }) => rest)(updated);
+
+    return NextResponse.json({ product: responseProduct });
+  } catch (err) {
+    const { status, message } = getErrorStatusAndMessage(err, "Failed to update product");
+    return NextResponse.json({ error: message }, { status });
   }
-
-  const updated = await prisma.product.update({
-    where: { id },
-    data: {
-      sku: normalizedSku,
-      name: d.name?.trim(),
-      category: d.category?.trim(),
-      compatibleModels: d.compatibleModels?.trim(),
-      hsnCode: d.hsnCode?.trim(),
-      gstRate: d.gstRate,
-      stock: d.stock,
-      lowStockThreshold: d.lowStockThreshold,
-      unit: d.unit ? d.unit.trim().toUpperCase() : undefined,
-      supplierName:
-        d.supplierName !== undefined ? d.supplierName?.trim() || null : undefined,
-      ...(auth.user.role === "ADMIN"
-        ? {
-            purchasePrice: d.purchasePrice,
-            sellingPrice: d.sellingPrice,
-          }
-        : {}),
-    },
-  });
-
-  await logAudit({
-    user: auth.user,
-    action: "PRODUCT_UPDATED",
-    entityType: "Product",
-    entityId: updated.id,
-    details: `${auth.user.role} updated ${updated.sku} — ${updated.name} (Stock: ${updated.stock})`,
-  });
-
-  const responseProduct =
-    auth.user.role === "ADMIN"
-      ? updated
-      : (({ purchasePrice: _cost, ...rest }) => rest)(updated);
-
-  return NextResponse.json({ product: responseProduct });
 }
 

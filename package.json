@@ -8,14 +8,12 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "db:push": "prisma db push",
-    "db:migrate": "prisma migrate dev",
-    "db:seed": "tsx prisma/seed.ts",
-    "db:reset": "prisma migrate reset --force"
+    "db:seed": "tsx src/scripts/seed-firestore.ts"
   },
   "dependencies": {
-    "@prisma/client": "^6.19.3",
     "bcryptjs": "^3.0.2",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "jose": "^6.3.1",
     "lucide-react": "^1.89.0",
     "next": "^15.5.29",
@@ -32,10 +30,8 @@
     "@types/react-dom": "^19.1.2",
     "autoprefixer": "^10.4.21",
     "postcss": "^8.5.3",
-    "prisma": "^6.19.3",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3"
   }
 }
-

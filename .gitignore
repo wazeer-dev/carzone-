@@ -6,8 +6,9 @@ build
 .env
 .env*.local
 !.env.example
-prisma/*.db
-prisma/*.db-journal
 *.tsbuildinfo
 next-env.d.ts
+.firebase
+firebase-debug.log
+firestore-debug.log
 

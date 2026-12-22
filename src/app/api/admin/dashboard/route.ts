@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import {
+  listExpenses,
+  listInvoices,
+  listProducts,
+  listWorkJobs,
+} from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { toISTDateKey } from "@/lib/format";
 
@@ -11,44 +16,13 @@ export async function GET() {
   const todayKey = toISTDateKey(now);
   const currentMonthKey = todayKey.slice(0, 7); // YYYY-MM
 
-  const [invoices, expenses, works, products, invoiceItems] = await Promise.all([
-    prisma.invoice.findMany({
-      orderBy: { invoiceDate: "asc" },
-      select: {
-        id: true,
-        invoiceNumber: true,
-        invoiceDate: true,
-        grandTotal: true,
-        totalGst: true,
-        paymentStatus: true,
-      },
-    }),
-    prisma.expense.findMany({
-      orderBy: { expenseDate: "asc" },
-      select: {
-        id: true,
-        expenseDate: true,
-        totalAmount: true,
-        category: true,
-      },
-    }),
-    prisma.workJob.findMany({
-      orderBy: { deadline: "asc" },
-      include: { invoice: { select: { id: true, invoiceNumber: true } } },
-    }),
-    prisma.product.findMany({
-      where: { isActive: true },
-      orderBy: { stock: "asc" },
-    }),
-    prisma.invoiceItem.findMany({
-      select: {
-        name: true,
-        sku: true,
-        quantity: true,
-        total: true,
-      },
-    }),
+  const [invoices, expenses, works, products] = await Promise.all([
+    listInvoices("asc"),
+    listExpenses("asc"),
+    listWorkJobs({ orderByField: "deadline" }),
+    listProducts(true).then((list) => [...list].sort((a, b) => a.stock - b.stock)),
   ]);
+  const invoiceItems = invoices.flatMap((inv) => inv.items);
 
   let todaySales = 0;
   let todayInvoicesCount = 0;

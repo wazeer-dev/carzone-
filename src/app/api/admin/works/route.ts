@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
+import { createWorkJob, getErrorStatusAndMessage, listWorkJobs } from "@/lib/db";
 import { requireApiRole } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
@@ -36,20 +36,7 @@ export async function GET(request: Request) {
   const statusFilter = searchParams.get("status") || "ALL";
   const search = (searchParams.get("search") || "").trim().toLowerCase();
 
-  const works = await prisma.workJob.findMany({
-    orderBy: [{ deadline: "asc" }, { createdAt: "desc" }],
-    include: {
-      items: true,
-      invoice: {
-        select: {
-          id: true,
-          invoiceNumber: true,
-          grandTotal: true,
-          paymentStatus: true,
-        },
-      },
-    },
-  });
+  const works = await listWorkJobs({ orderByField: "deadline" });
 
   const now = Date.now();
   const filtered = works.filter((w) => {
@@ -99,59 +86,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Invalid deadline date/time" }, { status: 400 });
     }
 
-    const count = await prisma.workJob.count();
-    const year = new Date().getFullYear();
-    const jobNumber = `JOB-${year}-${String(count + 101).padStart(3, "0")}`;
-
-    const created = await prisma.$transaction(async (tx) => {
-      // Deduct stock for linked inventory items
-      for (const item of data.items) {
-        if (item.productId) {
-          const prod = await tx.product.findUnique({ where: { id: item.productId } });
-          if (!prod) {
-            throw new Error(`Selected product (${item.itemName}) no longer exists`);
-          }
-          if (prod.stock < item.quantity) {
-            throw new Error(
-              `Insufficient stock for ${prod.name} (Available: ${prod.stock}, Requested: ${item.quantity})`
-            );
-          }
-          await tx.product.update({
-            where: { id: prod.id },
-            data: { stock: { decrement: item.quantity } },
-          });
-        }
-      }
-
-      return tx.workJob.create({
-        data: {
-          jobNumber,
-          vehicleNumber: data.vehicleNumber.trim().toUpperCase(),
-          customerName: data.customerName.trim(),
-          customerPhone: data.customerPhone.trim(),
-          carMakeModel: data.carMakeModel.trim(),
-          accessoriesSummary: data.accessoriesSummary.trim(),
-          laborCharge: data.laborCharge,
-          laborGstRate: data.laborGstRate,
-          assignedTechnician: data.assignedTechnician.trim(),
-          priority: data.priority,
-          status: "PENDING",
-          deadline: deadlineDate,
-          notes: data.notes?.trim() || null,
-          stockDeducted: data.items.some((i) => Boolean(i.productId)),
-          items: {
-            create: data.items.map((i) => ({
-              productId: i.productId ?? null,
-              itemName: i.itemName,
-              sku: i.sku ?? null,
-              quantity: i.quantity,
-              unitPrice: i.unitPrice,
-              gstRate: i.gstRate,
-            })),
-          },
-        },
-        include: { items: true, invoice: true },
-      });
+    const created = await createWorkJob({
+      vehicleNumber: data.vehicleNumber,
+      customerName: data.customerName,
+      customerPhone: data.customerPhone,
+      carMakeModel: data.carMakeModel,
+      accessoriesSummary: data.accessoriesSummary,
+      laborCharge: data.laborCharge,
+      laborGstRate: data.laborGstRate,
+      assignedTechnician: data.assignedTechnician,
+      priority: data.priority,
+      deadline: deadlineDate,
+      notes: data.notes,
+      items: data.items,
     });
 
     await logAudit({
@@ -164,8 +111,11 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ work: created }, { status: 201 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to create work job";
-    return NextResponse.json({ error: message }, { status: 400 });
+    const { status, message } = getErrorStatusAndMessage(
+      err,
+      "Failed to create work job"
+    );
+    return NextResponse.json({ error: message }, { status });
   }
 }
 
