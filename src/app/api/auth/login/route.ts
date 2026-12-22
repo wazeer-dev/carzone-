@@ -1,0 +1,85 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { prisma } from "@/lib/prisma";
+import { verifyPassword } from "@/lib/password";
+import { getCookieOptions, signSessionToken } from "@/lib/auth";
+import { logAudit } from "@/lib/audit";
+import type { UserRole } from "@/types";
+
+const loginSchema = z.object({
+  email: z.string().email("Enter a valid email address"),
+  password: z.string().min(4, "Password is required"),
+});
+
+export async function POST(request: Request) {
+  try {
+    const body = await request.json();
+    const parsed = loginSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid credentials" },
+        { status: 400 }
+      );
+    }
+
+    const email = parsed.data.email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    if (!user || !user.isActive) {
+      return NextResponse.json(
+        { error: "Invalid email or account is inactive" },
+        { status: 401 }
+      );
+    }
+
+    const valid = await verifyPassword(parsed.data.password, user.passwordHash);
+    if (!valid) {
+      return NextResponse.json(
+        { error: "Invalid email or password" },
+        { status: 401 }
+      );
+    }
+
+    if (user.role !== "ADMIN" && user.role !== "ACCOUNTANT") {
+      return NextResponse.json(
+        { error: "Role not enabled in this portal" },
+        { status: 403 }
+      );
+    }
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
+
+    const sessionUser = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role as UserRole,
+    };
+
+    const token = await signSessionToken(sessionUser);
+    await logAudit({
+      user: sessionUser,
+      action: "USER_LOGIN",
+      entityType: "User",
+      entityId: user.id,
+      details: `${user.name} (${user.role}) signed in`,
+    });
+
+    const response = NextResponse.json({
+      user: sessionUser,
+      redirectTo: user.role === "ADMIN" ? "/admin" : "/accounts",
+    });
+    response.cookies.set({ ...getCookieOptions(), value: token });
+    return response;
+  } catch (err) {
+    console.error("Login error:", err);
+    return NextResponse.json(
+      { error: "Internal server error during sign-in" },
+      { status: 500 }
+    );
+  }
+}
+
