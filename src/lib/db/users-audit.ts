@@ -7,6 +7,7 @@ import {
   type DbUser,
 } from "@/lib/db-types";
 import { HttpAppError } from "@/lib/db/errors";
+import { hashPassword } from "@/lib/password";
 
 export type SafeUser = Omit<DbUser, "passwordHash" | "updatedAt">;
 
@@ -28,17 +29,82 @@ export async function getUserById(id: string): Promise<DbUser | null> {
   return docToUser(snap);
 }
 
+/**
+ * Automatically bootstraps default Admin & Accountant demo accounts on first login
+ * when a fresh Firestore `users` collection has 0 documents.
+ */
+async function ensureDefaultUsersBootstrapped(): Promise<void> {
+  const db = getFirestoreDb();
+  const usersCol = db.collection(COLLECTIONS.USERS);
+
+  const [adminHash, accountsHash] = await Promise.all([
+    hashPassword("Admin@123"),
+    hashPassword("Accounts@123"),
+  ]);
+
+  await db.runTransaction(async (tx) => {
+    const existingAny = await tx.get(usersCol.limit(1));
+    if (!existingAny.empty) return;
+
+    const now = new Date();
+    tx.set(usersCol.doc(), {
+      name: "Arjun Menon",
+      email: "admin@carzonepro.in",
+      phone: "+91 98470 54321",
+      passwordHash: adminHash,
+      role: "ADMIN",
+      isActive: true,
+      lastLoginAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    tx.set(usersCol.doc(), {
+      name: "Meera Nair",
+      email: "accounts@carzonepro.in",
+      phone: "+91 98471 88210",
+      passwordHash: accountsHash,
+      role: "ACCOUNTANT",
+      isActive: true,
+      lastLoginAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    tx.set(usersCol.doc(), {
+      name: "Rahul Krishnan",
+      email: "rahul.accounts@carzonepro.in",
+      phone: "+91 97450 33190",
+      passwordHash: accountsHash,
+      role: "ACCOUNTANT",
+      isActive: true,
+      lastLoginAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
 export async function getUserByEmail(email: string): Promise<DbUser | null> {
   const normalized = email.trim().toLowerCase();
   if (!normalized) return null;
   const db = getFirestoreDb();
-  const snap = await db
-    .collection(COLLECTIONS.USERS)
-    .where("email", "==", normalized)
-    .limit(1)
-    .get();
-  if (snap.empty) return null;
-  return docToUser(snap.docs[0]);
+  const usersCol = db.collection(COLLECTIONS.USERS);
+
+  const snap = await usersCol.where("email", "==", normalized).limit(1).get();
+  if (!snap.empty) {
+    return docToUser(snap.docs[0]);
+  }
+
+  // If no user matched, check if the users collection is completely empty and bootstrap once
+  const anySnap = await usersCol.limit(1).get();
+  if (anySnap.empty) {
+    await ensureDefaultUsersBootstrapped();
+    const retrySnap = await usersCol.where("email", "==", normalized).limit(1).get();
+    if (!retrySnap.empty) {
+      return docToUser(retrySnap.docs[0]);
+    }
+  }
+
+  return null;
 }
 
 export async function listUsers(): Promise<SafeUser[]> {

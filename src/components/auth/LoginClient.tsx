@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState } from "react";
-import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   CarFront,
@@ -13,7 +12,6 @@ import {
 import { useToast } from "@/components/ui/ToastProvider";
 
 export function LoginClient() {
-  const router = useRouter();
   const { showToast } = useToast();
 
   const [email, setEmail] = useState("");
@@ -44,8 +42,7 @@ export function LoginClient() {
       }
 
       showToast(`Signed in as ${data.user.name}`, "success");
-      router.push(data.redirectTo || "/");
-      router.refresh();
+      window.location.assign(data.redirectTo || "/");
     } catch {
       setError("Network error while signing in.");
       setLoadingRole(null);

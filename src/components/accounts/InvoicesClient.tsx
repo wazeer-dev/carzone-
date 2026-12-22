@@ -128,7 +128,7 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
   const [vehicleNumber, setVehicleNumber] = useState("");
   const [carMakeModel, setCarMakeModel] = useState("");
   const [taxType, setTaxType] = useState<TaxType>("INTRA_STATE");
-  const [placeOfSupply, setPlaceOfSupply] = useState("Kerala (32)");
+  const placeOfSupply = "Kerala (32)";
   const [discount, setDiscount] = useState("0");
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("CASH");
   const [isPartial, setIsPartial] = useState(false);

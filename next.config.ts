@@ -6,6 +6,7 @@ export default function nextConfig(phase: string): NextConfig {
 
   return {
     distDir: isDev ? ".next-dev" : ".next",
+    serverExternalPackages: ["firebase-admin", "@google-cloud/firestore", "bcryptjs"],
     images: {
       unoptimized: true,
     },

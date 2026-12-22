@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import { getSessionUser, SESSION_COOKIE_NAME } from "@/lib/auth";
+import { getCookieOptions, getSessionUser } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 
-export async function POST() {
+export async function POST(request: Request) {
   const user = await getSessionUser();
   if (user) {
     await logAudit({
@@ -16,10 +16,8 @@ export async function POST() {
 
   const response = NextResponse.json({ ok: true });
   response.cookies.set({
-    name: SESSION_COOKIE_NAME,
+    ...getCookieOptions(request),
     value: "",
-    httpOnly: true,
-    path: "/",
     maxAge: 0,
   });
   return response;

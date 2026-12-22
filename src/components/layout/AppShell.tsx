@@ -114,8 +114,7 @@ export function AppShell({
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
     showToast("Signed out", "info");
-    router.push("/login");
-    router.refresh();
+    window.location.assign("/login");
   }
 
   const activeNavClass = isAdminPanel

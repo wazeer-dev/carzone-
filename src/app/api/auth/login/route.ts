@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getUserByEmail, updateUser } from "@/lib/db";
+import {
+  formatFirebaseSetupError,
+  isFirebaseSetupError,
+} from "@/lib/firebase-admin";
 import { verifyPassword } from "@/lib/password";
 import { getCookieOptions, signSessionToken } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
@@ -69,9 +73,14 @@ export async function POST(request: Request) {
       user: sessionUser,
       redirectTo: user.role === "ADMIN" ? "/admin" : "/accounts",
     });
-    response.cookies.set({ ...getCookieOptions(), value: token });
+    response.cookies.set({ ...getCookieOptions(request), value: token });
     return response;
   } catch (err) {
+    if (isFirebaseSetupError(err)) {
+      const setupMsg = formatFirebaseSetupError(err);
+      console.warn("Firebase setup warning:", setupMsg);
+      return NextResponse.json({ error: setupMsg }, { status: 503 });
+    }
     console.error("Login error:", err);
     return NextResponse.json(
       { error: "Internal server error during sign-in" },

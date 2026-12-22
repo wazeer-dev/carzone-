@@ -17,18 +17,23 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   const payload = await verifySessionToken(token);
   if (!payload) return null;
 
-  // Verify user still exists and is active in Firestore
-  const dbUser = await getUserById(payload.id);
+  try {
+    // Verify user still exists and is active in Firestore
+    const dbUser = await getUserById(payload.id);
 
-  if (!dbUser || !dbUser.isActive) return null;
-  if (dbUser.role !== "ADMIN" && dbUser.role !== "ACCOUNTANT") return null;
+    if (!dbUser || !dbUser.isActive) return null;
+    if (dbUser.role !== "ADMIN" && dbUser.role !== "ACCOUNTANT") return null;
 
-  return {
-    id: dbUser.id,
-    name: dbUser.name,
-    email: dbUser.email,
-    role: dbUser.role as UserRole,
-  };
+    return {
+      id: dbUser.id,
+      name: dbUser.name,
+      email: dbUser.email,
+      role: dbUser.role as UserRole,
+    };
+  } catch (err) {
+    console.error("Session verification error:", err);
+    return null;
+  }
 }
 
 export async function requirePageRole(allowedRoles: UserRole[]): Promise<SessionUser> {
@@ -69,12 +74,33 @@ export async function requireApiRole(
   return { user };
 }
 
-export function getCookieOptions() {
+export function getCookieOptions(request?: Request) {
+  let isHttps = process.env.VERCEL === "1";
+  if (request) {
+    const forwardedProto = request.headers.get("x-forwarded-proto");
+    if (forwardedProto) {
+      isHttps = forwardedProto.split(",")[0]?.trim() === "https";
+    } else {
+      try {
+        isHttps = new URL(request.url).protocol === "https:";
+      } catch {
+        // retain default
+      }
+    }
+  }
+
+  const secure =
+    process.env.COOKIE_SECURE === "true"
+      ? true
+      : process.env.COOKIE_SECURE === "false"
+        ? false
+        : isHttps;
+
   return {
     name: SESSION_COOKIE_NAME,
     httpOnly: true,
     sameSite: "lax" as const,
-    secure: process.env.COOKIE_SECURE === "true" || process.env.VERCEL === "1",
+    secure,
     path: "/",
     maxAge: 60 * 60 * 24 * 7, // 7 days
   };
