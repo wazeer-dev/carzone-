@@ -6,6 +6,10 @@ export default function nextConfig(phase: string): NextConfig {
 
   return {
     distDir: isDev ? ".next-dev" : ".next",
+    outputFileTracingIncludes: {
+      "/*": ["./prisma/template.db", "./node_modules/.prisma/client/**/*"],
+      "/**": ["./prisma/template.db", "./node_modules/.prisma/client/**/*"],
+    },
     images: {
       unoptimized: true,
     },

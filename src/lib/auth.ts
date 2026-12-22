@@ -77,7 +77,7 @@ export function getCookieOptions() {
     name: SESSION_COOKIE_NAME,
     httpOnly: true,
     sameSite: "lax" as const,
-    secure: process.env.COOKIE_SECURE === "true",
+    secure: process.env.COOKIE_SECURE === "true" || process.env.VERCEL === "1",
     path: "/",
     maxAge: 60 * 60 * 24 * 7, // 7 days
   };
