@@ -1,6 +1,7 @@
 import React from "react";
 import { redirect } from "next/navigation";
 import { getSessionUser } from "@/lib/auth";
+import { isDemoMode } from "@/lib/firebase-admin";
 import { LoginClient } from "@/components/auth/LoginClient";
 
 export default async function LoginPage() {
@@ -10,5 +11,5 @@ export default async function LoginPage() {
     redirect(user.role === "ADMIN" ? "/admin" : "/accounts");
   }
 
-  return <LoginClient />;
+  return <LoginClient demoMode={isDemoMode()} />;
 }

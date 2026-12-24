@@ -11,11 +11,47 @@ import {
   type ServiceAccount,
 } from "firebase-admin/app";
 import { getFirestore, type Firestore } from "firebase-admin/firestore";
+import { getDemoFirestoreDb } from "@/lib/demo-firestore";
 
 const globalForFirebase = globalThis as unknown as {
   firebaseAdminApp: App | undefined;
   firestoreDb: Firestore | undefined;
 };
+
+function getGcloudAdcPath(): string {
+  return process.platform === "win32" && process.env.APPDATA
+    ? path.join(process.env.APPDATA, "gcloud", "application_default_credentials.json")
+    : path.join(os.homedir(), ".config", "gcloud", "application_default_credentials.json");
+}
+
+function isGcpRuntime(): boolean {
+  return Boolean(
+    process.env.K_SERVICE ||
+      process.env.GAE_ENV ||
+      process.env.FUNCTION_TARGET ||
+      process.env.CLOUD_RUN_JOB
+  );
+}
+
+/**
+ * Returns true only when NO Firebase credentials are configured at all
+ * (so partial/malformed configs still throw FirebaseSetupError).
+ * Set DEMO_MODE="false" to force strict credential failure instead.
+ */
+export function isDemoMode(): boolean {
+  if (process.env.DEMO_MODE === "false") return false;
+  const hasAnyEnvCred = Boolean(
+    process.env.FIRESTORE_EMULATOR_HOST ||
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      process.env.FIREBASE_CLIENT_EMAIL ||
+      process.env.FIREBASE_PRIVATE_KEY ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()
+  );
+  if (hasAnyEnvCred) return false;
+  if (isGcpRuntime()) return false;
+  if (fs.existsSync(getGcloudAdcPath())) return false;
+  return true;
+}
 
 export class FirebaseSetupError extends Error {
   constructor(message: string) {
@@ -140,18 +176,7 @@ function createFirebaseAdminApp(): App {
     });
   }
 
-  const isGcpRuntime = Boolean(
-    process.env.K_SERVICE ||
-      process.env.GAE_ENV ||
-      process.env.FUNCTION_TARGET ||
-      process.env.CLOUD_RUN_JOB
-  );
-  const gcloudAdcPath =
-    process.platform === "win32" && process.env.APPDATA
-      ? path.join(process.env.APPDATA, "gcloud", "application_default_credentials.json")
-      : path.join(os.homedir(), ".config", "gcloud", "application_default_credentials.json");
-
-  if (!isGcpRuntime && !fs.existsSync(gcloudAdcPath)) {
+  if (!isGcpRuntime() && !fs.existsSync(getGcloudAdcPath())) {
     throw new FirebaseSetupError(
       "Firebase Admin credentials are missing. Add FIREBASE_CLIENT_EMAIL & FIREBASE_PRIVATE_KEY (or FIREBASE_SERVICE_ACCOUNT_JSON / GOOGLE_APPLICATION_CREDENTIALS) in .env / deployment settings."
     );
@@ -164,6 +189,10 @@ function createFirebaseAdminApp(): App {
 }
 
 export function getFirestoreDb(): Firestore {
+  if (isDemoMode()) {
+    return getDemoFirestoreDb();
+  }
+
   if (globalForFirebase.firestoreDb) {
     return globalForFirebase.firestoreDb;
   }

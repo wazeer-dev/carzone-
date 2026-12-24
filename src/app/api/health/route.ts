@@ -1,12 +1,15 @@
 import { NextResponse } from "next/server";
 import { checkDbHealth } from "@/lib/db";
+import { isDemoMode } from "@/lib/firebase-admin";
 
 export async function GET() {
   try {
     await checkDbHealth();
+    const demoMode = isDemoMode();
     return NextResponse.json({
       status: "ok",
-      database: "firestore",
+      database: demoMode ? "demo-memory" : "firestore",
+      demoMode,
       projectId:
         process.env.FIREBASE_PROJECT_ID ||
         process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||

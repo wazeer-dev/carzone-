@@ -56,10 +56,12 @@ interface SearchResultItem {
 export function AppShell({
   user,
   panel,
+  demoMode = false,
   children,
 }: {
   user: SessionUser;
   panel: "admin" | "accounts";
+  demoMode?: boolean;
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
@@ -216,6 +218,17 @@ export function AppShell({
           isLight ? "border-slate-200" : "border-slate-800/80"
         }`}
       >
+        {demoMode && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-[11px] leading-snug ${
+              isLight
+                ? "border-amber-200 bg-amber-50 text-amber-800"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+            }`}
+          >
+            <span className="font-semibold">Demo Mode:</span> sample data (resets on restart).
+          </div>
+        )}
         {user.role === "ADMIN" && (
           <Link
             href={isAdminPanel ? "/accounts" : "/admin"}
