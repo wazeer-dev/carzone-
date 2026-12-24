@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import bcrypt from "bcryptjs";
 import type { Firestore } from "firebase-admin/firestore";
 import { COLLECTIONS } from "@/lib/db-types";
@@ -5,6 +6,9 @@ import { calculateGstInvoice, round2 } from "@/lib/gst";
 
 type StoredDoc = Record<string, unknown>;
 type WhereOp = "==" | "!=" | "in" | ">";
+
+const DEMO_SNAPSHOT_VERSION = 1;
+const DATE_TAG = "__carzoneDate";
 
 interface WhereClause {
   field: string;
@@ -29,6 +33,43 @@ function cloneValue<T>(value: T): T {
       if (v !== undefined) out[k] = cloneValue(v);
     }
     return out as T;
+  }
+  return value;
+}
+
+function encodeValue(value: unknown): unknown {
+  if (value instanceof Date) {
+    return { [DATE_TAG]: value.toISOString() };
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => encodeValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = encodeValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function decodeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length === 1 && keys[0] === DATE_TAG && typeof record[DATE_TAG] === "string") {
+      const parsed = new Date(record[DATE_TAG]);
+      return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) {
+      out[k] = decodeValue(v);
+    }
+    return out;
   }
   return value;
 }
@@ -265,13 +306,13 @@ class DemoTransaction {
   }
 }
 
-class DemoFirestore {
+export class DemoFirestore {
   private readonly collections = new Map<string, Map<string, StoredDoc>>();
   private idCounter = 1;
   private txChain: Promise<void> = Promise.resolve();
 
   nextId(): string {
-    return `demo_${this.idCounter++}`;
+    return `demo_${this.idCounter++}_${Date.now().toString(36)}`;
   }
 
   settings(): void {
@@ -369,6 +410,54 @@ class DemoFirestore {
       return await fn(new DemoTransaction(this));
     } finally {
       release();
+    }
+  }
+
+  exportSnapshot(): string {
+    const collectionsObj: Record<string, Record<string, unknown>> = {};
+    for (const [colName, docs] of this.collections.entries()) {
+      const colObj: Record<string, unknown> = {};
+      for (const [docId, docData] of docs.entries()) {
+        colObj[docId] = encodeValue(docData);
+      }
+      collectionsObj[colName] = colObj;
+    }
+    return JSON.stringify({
+      v: DEMO_SNAPSHOT_VERSION,
+      idCounter: this.idCounter,
+      collections: collectionsObj,
+    });
+  }
+
+  importSnapshot(raw: string): boolean {
+    try {
+      const parsed = JSON.parse(raw) as {
+        v?: number;
+        idCounter?: number;
+        collections?: Record<string, Record<string, unknown>>;
+      };
+      if (parsed.v !== DEMO_SNAPSHOT_VERSION || !parsed.collections) {
+        return false;
+      }
+      this.collections.clear();
+      this.idCounter =
+        typeof parsed.idCounter === "number" && parsed.idCounter > 0
+          ? parsed.idCounter
+          : 1;
+      for (const [colName, docs] of Object.entries(parsed.collections)) {
+        if (!docs || typeof docs !== "object") continue;
+        const map = new Map<string, StoredDoc>();
+        for (const [docId, encodedDoc] of Object.entries(docs)) {
+          const decoded = decodeValue(encodedDoc);
+          if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+            map.set(docId, decoded as StoredDoc);
+          }
+        }
+        this.collections.set(colName, map);
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 }
@@ -925,15 +1014,45 @@ function seedDemoDatabase(db: DemoFirestore): void {
   put(COLLECTIONS.COUNTERS, "expenses", { seq: 82, updatedAt: now });
 }
 
+const demoStorage = new AsyncLocalStorage<DemoFirestore>();
+
 const globalForDemo = globalThis as unknown as {
   carzoneDemoFirestore?: DemoFirestore;
 };
 
+export function createFreshDemoFirestore(): DemoFirestore {
+  const db = new DemoFirestore();
+  seedDemoDatabase(db);
+  return db;
+}
+
+export function deserializeDemoFirestore(raw?: string | null): DemoFirestore {
+  const db = new DemoFirestore();
+  if (raw && db.importSnapshot(raw)) {
+    return db;
+  }
+  seedDemoDatabase(db);
+  return db;
+}
+
+export function runWithDemoFirestore<T>(
+  db: DemoFirestore,
+  fn: () => Promise<T>
+): Promise<T> {
+  return demoStorage.run(db, fn);
+}
+
+export function isInsideScopedDemoRequest(): boolean {
+  return Boolean(demoStorage.getStore());
+}
+
 export function getDemoFirestoreDb(): Firestore {
+  const scoped = demoStorage.getStore();
+  if (scoped) {
+    return scoped as unknown as Firestore;
+  }
   if (!globalForDemo.carzoneDemoFirestore) {
-    const db = new DemoFirestore();
-    seedDemoDatabase(db);
-    globalForDemo.carzoneDemoFirestore = db;
+    globalForDemo.carzoneDemoFirestore = createFreshDemoFirestore();
   }
   return globalForDemo.carzoneDemoFirestore as unknown as Firestore;
 }

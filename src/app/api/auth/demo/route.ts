@@ -1,17 +1,22 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getUserByEmail, updateUser } from "@/lib/db";
+import { getUserByEmail, getUserById, updateUser } from "@/lib/db";
 import {
   formatFirebaseSetupError,
   isDemoMode,
   isFirebaseSetupError,
 } from "@/lib/firebase-admin";
-import { getCookieOptions, signSessionToken } from "@/lib/auth";
+import {
+  getCookieOptions,
+  getLastPanelCookieOptions,
+  signSessionToken,
+} from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import type { UserRole } from "@/types";
 
 const demoSchema = z.object({
-  role: z.enum(["ADMIN", "ACCOUNTANT"]),
+  role: z.enum(["ADMIN", "ACCOUNTANT"]).optional(),
+  userId: z.string().min(1).optional(),
 });
 
 const DEMO_EMAIL_BY_ROLE: Record<"ADMIN" | "ACCOUNTANT", string> = {
@@ -30,16 +35,31 @@ export async function POST(request: Request) {
 
     const body = await request.json();
     const parsed = demoSchema.safeParse(body);
-    if (!parsed.success) {
-      return NextResponse.json({ error: "Select Admin or Accounts demo." }, { status: 400 });
+    if (!parsed.success || (!parsed.data.role && !parsed.data.userId)) {
+      return NextResponse.json(
+        { error: "Select Admin or Accounts demo." },
+        { status: 400 }
+      );
     }
 
-    const role = parsed.data.role;
-    const user = await getUserByEmail(DEMO_EMAIL_BY_ROLE[role]);
+    let user = null;
+    if (parsed.data.userId && isDemoMode()) {
+      user = await getUserById(parsed.data.userId);
+    } else if (parsed.data.role) {
+      user = await getUserByEmail(DEMO_EMAIL_BY_ROLE[parsed.data.role]);
+    }
+
     if (!user || !user.isActive) {
       return NextResponse.json(
-        { error: "Demo account is not available." },
+        { error: "Demo account is not available or inactive." },
         { status: 404 }
+      );
+    }
+
+    if (user.role !== "ADMIN" && user.role !== "ACCOUNTANT") {
+      return NextResponse.json(
+        { error: "Role not enabled in this portal." },
+        { status: 403 }
       );
     }
 
@@ -52,6 +72,7 @@ export async function POST(request: Request) {
       role: user.role as UserRole,
     };
 
+    const panel = user.role === "ADMIN" ? "admin" : "accounts";
     const token = await signSessionToken(sessionUser);
     await logAudit({
       user: sessionUser,
@@ -64,9 +85,10 @@ export async function POST(request: Request) {
     const response = NextResponse.json({
       user: sessionUser,
       demoMode: isDemoMode(),
-      redirectTo: user.role === "ADMIN" ? "/admin" : "/accounts",
+      redirectTo: `/${panel}`,
     });
     response.cookies.set({ ...getCookieOptions(request), value: token });
+    response.cookies.set({ ...getLastPanelCookieOptions(request), value: panel });
     return response;
   } catch (err) {
     if (isFirebaseSetupError(err)) {

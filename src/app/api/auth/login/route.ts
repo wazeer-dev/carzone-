@@ -6,7 +6,11 @@ import {
   isFirebaseSetupError,
 } from "@/lib/firebase-admin";
 import { verifyPassword } from "@/lib/password";
-import { getCookieOptions, signSessionToken } from "@/lib/auth";
+import {
+  getCookieOptions,
+  getLastPanelCookieOptions,
+  signSessionToken,
+} from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
 import type { UserRole } from "@/types";
 
@@ -60,6 +64,7 @@ export async function POST(request: Request) {
       role: user.role as UserRole,
     };
 
+    const panel = user.role === "ADMIN" ? "admin" : "accounts";
     const token = await signSessionToken(sessionUser);
     await logAudit({
       user: sessionUser,
@@ -71,9 +76,10 @@ export async function POST(request: Request) {
 
     const response = NextResponse.json({
       user: sessionUser,
-      redirectTo: user.role === "ADMIN" ? "/admin" : "/accounts",
+      redirectTo: `/${panel}`,
     });
     response.cookies.set({ ...getCookieOptions(request), value: token });
+    response.cookies.set({ ...getLastPanelCookieOptions(request), value: panel });
     return response;
   } catch (err) {
     if (isFirebaseSetupError(err)) {

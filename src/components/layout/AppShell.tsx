@@ -13,6 +13,7 @@ import {
   Menu,
   Package,
   ReceiptIndianRupee,
+  RotateCcw,
   Search,
   ShoppingBag,
   Users,
@@ -23,6 +24,7 @@ import {
 import type { SessionUser } from "@/types";
 import { useToast } from "@/components/ui/ToastProvider";
 import { PanelThemeProvider } from "@/components/ui/ThemeContext";
+import { resetDemoData } from "@/components/layout/DemoSyncProvider";
 
 interface NavItem {
   label: string;
@@ -117,6 +119,44 @@ export function AppShell({
     await fetch("/api/auth/logout", { method: "POST" });
     showToast("Signed out", "info");
     window.location.assign("/login");
+  }
+
+  const [switchingPanel, setSwitchingPanel] = useState(false);
+
+  async function handleSwitchPanel() {
+    const targetPanel = isAdminPanel ? "accounts" : "admin";
+    if (user.role === "ADMIN" && !demoMode) {
+      router.push(`/${targetPanel}`);
+      return;
+    }
+    setSwitchingPanel(true);
+    try {
+      const targetRole = isAdminPanel ? "ACCOUNTANT" : "ADMIN";
+      const res = await fetch("/api/auth/demo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: targetRole }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Unable to switch panel", "error");
+        setSwitchingPanel(false);
+        return;
+      }
+      window.location.assign(`/${targetPanel}`);
+    } catch {
+      showToast("Network error while switching panel", "error");
+      setSwitchingPanel(false);
+    }
+  }
+
+  function handleResetDemo() {
+    if (!window.confirm("Reset all demo data saved on this device back to default sample data?")) {
+      return;
+    }
+    resetDemoData();
+    showToast("Demo data reset", "info");
+    window.location.reload();
   }
 
   const activeNavClass = isAdminPanel
@@ -220,27 +260,66 @@ export function AppShell({
       >
         {demoMode && (
           <div
-            className={`rounded-lg border px-3 py-2 text-[11px] leading-snug ${
+            className={`space-y-2 rounded-lg border px-3 py-2.5 text-[11px] leading-snug ${
               isLight
                 ? "border-amber-200 bg-amber-50 text-amber-800"
                 : "border-amber-500/30 bg-amber-500/10 text-amber-300"
             }`}
           >
-            <span className="font-semibold">Demo Mode:</span> sample data (resets on restart).
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">Demo Mode</span>
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                  isLight
+                    ? "border-amber-300 bg-white/80 text-amber-900 hover:bg-white"
+                    : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                }`}
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                Reset
+              </button>
+            </div>
+            <p className="text-[10px] opacity-85">
+              Saved locally in this browser (session cookie + local storage).
+            </p>
           </div>
         )}
-        {user.role === "ADMIN" && (
-          <Link
-            href={isAdminPanel ? "/accounts" : "/admin"}
-            className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-              isLight
-                ? "border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
-                : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700 hover:text-white"
-            }`}
-          >
-            <span>{isAdminPanel ? "Accounts Panel" : "Admin Panel"}</span>
-            <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
-          </Link>
+        {(user.role === "ADMIN" || demoMode) && (
+          demoMode ? (
+            <button
+              type="button"
+              disabled={switchingPanel}
+              onClick={handleSwitchPanel}
+              className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-60 ${
+                isLight
+                  ? "border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                  : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700 hover:text-white"
+              }`}
+            >
+              <span>
+                {switchingPanel
+                  ? "Switching..."
+                  : isAdminPanel
+                    ? "Switch to Accounts"
+                    : "Switch to Admin"}
+              </span>
+              <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
+            </button>
+          ) : (
+            <Link
+              href={isAdminPanel ? "/accounts" : "/admin"}
+              className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                isLight
+                  ? "border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                  : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700 hover:text-white"
+              }`}
+            >
+              <span>{isAdminPanel ? "Accounts Panel" : "Admin Panel"}</span>
+              <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
+            </Link>
+          )
         )}
 
         <div
@@ -417,7 +496,29 @@ export function AppShell({
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                {demoMode && (
+                  <button
+                    type="button"
+                    disabled={switchingPanel}
+                    onClick={handleSwitchPanel}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                      isLight
+                        ? "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                        : "border-slate-700 bg-slate-900/70 text-slate-200 hover:bg-slate-800"
+                    }`}
+                    title={isAdminPanel ? "Switch to Accounts Panel" : "Switch to Admin Panel"}
+                  >
+                    <ArrowLeftRight className="h-3 w-3" />
+                    <span>
+                      {switchingPanel
+                        ? "..."
+                        : isAdminPanel
+                          ? "Accounts"
+                          : "Admin"}
+                    </span>
+                  </button>
+                )}
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
                     isLight
