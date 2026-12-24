@@ -27,6 +27,7 @@ import * as accountsExpenseById from "@/app/api/accounts/expenses/[id]/route";
 import * as accountsLedgers from "@/app/api/accounts/ledgers/route";
 import * as accountsReconciliation from "@/app/api/accounts/ledgers/reconciliation/route";
 import * as accountsReports from "@/app/api/accounts/reports/[type]/route";
+import * as accountsSettings from "@/app/api/accounts/settings/route";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -142,6 +143,11 @@ async function invokeHandler(
   if (reportMatch && m === "GET") {
     const context = { params: Promise.resolve({ type: decodeURIComponent(reportMatch[1]) }) };
     return accountsReports.GET(req, context);
+  }
+
+  if (pathname === "/api/accounts/settings") {
+    if (m === "GET") return accountsSettings.GET();
+    if (m === "PATCH") return accountsSettings.PATCH(req);
   }
 
   return null;

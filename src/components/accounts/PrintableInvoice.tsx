@@ -1,8 +1,10 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Printer } from "lucide-react";
+import { UpiQrCode } from "@/components/accounts/UpiQrCode";
+import { buildUpiUri, DEFAULT_PAYEE_NAME, DEFAULT_UPI_ID } from "@/lib/upi";
 import {
   formatDate,
   formatINR,
@@ -56,6 +58,26 @@ export interface PrintableInvoiceProps {
 
 export function PrintableInvoice({ invoice }: PrintableInvoiceProps) {
   const isInterState = invoice.taxType === "INTER_STATE";
+  const [upiId, setUpiId] = useState(DEFAULT_UPI_ID);
+  const [payeeName, setPayeeName] = useState(DEFAULT_PAYEE_NAME);
+
+  useEffect(() => {
+    if (invoice.balanceDue <= 0) return;
+    let active = true;
+    fetch("/api/accounts/settings", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.settings?.upiId) return;
+        setUpiId(data.settings.upiId);
+        setPayeeName(data.settings.payeeName || DEFAULT_PAYEE_NAME);
+      })
+      .catch(() => {
+        // Keep defaults
+      });
+    return () => {
+      active = false;
+    };
+  }, [invoice.balanceDue]);
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
@@ -269,6 +291,28 @@ export function PrintableInvoice({ invoice }: PrintableInvoiceProps) {
                 <strong>{formatINR(invoice.balanceDue)}</strong>
               </p>
             </div>
+            {invoice.balanceDue > 0 && (
+              <div className="flex items-center gap-3 border-t border-slate-200 pt-2.5">
+                <UpiQrCode
+                  uri={buildUpiUri({
+                    upiId,
+                    payeeName,
+                    amount: invoice.balanceDue,
+                    transactionRef: invoice.invoiceNumber,
+                    note: `Invoice ${invoice.invoiceNumber}`,
+                  })}
+                  size={84}
+                  className="shrink-0"
+                />
+                <div className="text-[11px] leading-snug text-slate-600">
+                  <p className="font-bold text-slate-800">Scan to Pay via UPI</p>
+                  <p className="font-mono text-[10px] text-slate-700">{upiId}</p>
+                  <p className="mt-0.5 font-mono font-semibold text-slate-900">
+                    Due: {formatINR(invoice.balanceDue)}
+                  </p>
+                </div>
+              </div>
+            )}
             {invoice.notes && (
               <div className="border-t border-slate-200 pt-2 text-[11px] text-slate-600">
                 Notes: {invoice.notes}

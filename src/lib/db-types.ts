@@ -10,7 +10,14 @@ export const COLLECTIONS = {
   AUDIT_LOGS: "auditLogs",
   DAILY_RECONCILIATIONS: "dailyReconciliations",
   COUNTERS: "counters",
+  SETTINGS: "settings",
 } as const;
+
+export interface DbShopSettings {
+  upiId: string;
+  payeeName: string;
+  updatedAt: Date;
+}
 
 export interface DbUser {
   id: string;

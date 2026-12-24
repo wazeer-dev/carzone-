@@ -10,12 +10,14 @@ import {
   HandCoins,
   Landmark,
   Plus,
+  QrCode,
   Scale,
   Smartphone,
 } from "lucide-react";
 import { KpiCard } from "@/components/ui/KpiCard";
 import { Modal } from "@/components/ui/Modal";
 import { useToast } from "@/components/ui/ToastProvider";
+import { UpiQrModal } from "@/components/accounts/UpiQrModal";
 import {
   formatDateTime,
   formatINR,
@@ -99,6 +101,12 @@ export function LedgersClient() {
   const [settleRef, setSettleRef] = useState("");
   const [settleNotes, setSettleNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [upiTarget, setUpiTarget] = useState<{
+    party: PartyAccount;
+    amount: number;
+    reference?: string;
+    notes?: string;
+  } | null>(null);
 
   // Manual Entry Modal
   const [manualOpen, setManualOpen] = useState(false);
@@ -145,37 +153,59 @@ export function LedgersClient() {
     .filter((sup) => sup.balance > 0)
     .reduce((s, sup) => s + sup.balance, 0);
 
-  async function handleSettleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!settleModal) return;
+  async function submitSettlement(params: {
+    action: "SETTLE_CUSTOMER" | "SETTLE_SUPPLIER";
+    party: PartyAccount;
+    amount: number;
+    mode: "CASH" | "UPI" | "BANK_TRANSFER";
+    reference?: string | null;
+    notes?: string | null;
+  }) {
     setSubmitting(true);
     try {
       const res = await fetch("/api/accounts/ledgers", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: settleModal.action,
-          partyName: settleModal.party.partyName,
-          partyPhone: settleModal.party.partyPhone,
-          amount: Number(settleAmount),
-          paymentMode: settleMode,
-          reference: settleRef || null,
-          notes: settleNotes || null,
+          action: params.action,
+          partyName: params.party.partyName,
+          partyPhone: params.party.partyPhone,
+          amount: params.amount,
+          paymentMode: params.mode,
+          reference: params.reference || null,
+          notes: params.notes || null,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         showToast(data.error || "Settlement failed", "error");
-        return;
+        throw new Error(data.error || "Settlement failed");
       }
       showToast(
-        `Recorded ${formatINR(Number(settleAmount), false)} for ${settleModal.party.partyName}`,
+        `Recorded ${formatINR(params.amount, false)} for ${params.party.partyName}`,
         "success"
       );
       setSettleModal(null);
       await loadLedgers();
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSettleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!settleModal) return;
+    try {
+      await submitSettlement({
+        action: settleModal.action,
+        party: settleModal.party,
+        amount: Number(settleAmount),
+        mode: settleMode,
+        reference: settleRef || null,
+        notes: settleNotes || null,
+      });
+    } catch {
+      // Toast already shown
     }
   }
 
@@ -393,19 +423,34 @@ export function LedgersClient() {
                       </td>
                       <td className="px-5 py-3.5 text-right">
                         {c.balance > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSettleModal({ action: "SETTLE_CUSTOMER", party: c });
-                              setSettleAmount(String(c.balance));
-                              setSettleMode("UPI");
-                              setSettleRef("");
-                              setSettleNotes("");
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                          >
-                            <ArrowDownLeft className="h-3.5 w-3.5" /> Record Receipt
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setUpiTarget({
+                                  party: c,
+                                  amount: c.balance,
+                                  reference: c.openInvoices?.[0]?.invoiceNumber || "UDHAAR",
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                            >
+                              <QrCode className="h-3.5 w-3.5" /> UPI QR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSettleModal({ action: "SETTLE_CUSTOMER", party: c });
+                                setSettleAmount(String(c.balance));
+                                setSettleMode("UPI");
+                                setSettleRef("");
+                                setSettleNotes("");
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                            >
+                              <ArrowDownLeft className="h-3.5 w-3.5" /> Record Receipt
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -760,7 +805,7 @@ export function LedgersClient() {
               className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900"
             />
           </div>
-          <div className="flex justify-end gap-3 border-t border-slate-200 pt-4">
+          <div className="flex flex-wrap justify-end gap-3 border-t border-slate-200 pt-4">
             <button
               type="button"
               onClick={() => setSettleModal(null)}
@@ -768,6 +813,27 @@ export function LedgersClient() {
             >
               Cancel
             </button>
+            {settleModal?.action === "SETTLE_CUSTOMER" && settleMode === "UPI" && (
+              <button
+                type="button"
+                disabled={submitting || Number(settleAmount) <= 0}
+                onClick={() =>
+                  setUpiTarget({
+                    party: settleModal.party,
+                    amount: Number(settleAmount) || settleModal.party.balance,
+                    reference:
+                      settleRef ||
+                      settleModal.party.openInvoices?.[0]?.invoiceNumber ||
+                      "UDHAAR",
+                    notes: settleNotes,
+                  })
+                }
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                Show UPI QR
+              </button>
+            )}
             <button
               type="submit"
               disabled={submitting}
@@ -893,6 +959,38 @@ export function LedgersClient() {
           </div>
         </form>
       </Modal>
+
+      <UpiQrModal
+        open={Boolean(upiTarget)}
+        onClose={() => setUpiTarget(null)}
+        amount={upiTarget?.amount ?? 0}
+        reference={upiTarget?.reference || "UDHAAR"}
+        customerName={upiTarget?.party.partyName}
+        note={`Udhaar settlement - ${upiTarget?.party.partyName ?? ""}`}
+        confirmLabel="Mark Paid & Settle Udhaar"
+        onConfirmPaid={async ({ utr, simulated }) => {
+          if (!upiTarget) return;
+          const refText = utr || upiTarget.reference || null;
+          const noteText = [
+            upiTarget.notes?.trim(),
+            utr
+              ? simulated
+                ? `UPI Demo Ref: ${utr}`
+                : `UPI UTR: ${utr}`
+              : "UPI QR confirmed",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          await submitSettlement({
+            action: "SETTLE_CUSTOMER",
+            party: upiTarget.party,
+            amount: upiTarget.amount,
+            mode: "UPI",
+            reference: refText,
+            notes: noteText,
+          });
+        }}
+      />
     </div>
   );
 }

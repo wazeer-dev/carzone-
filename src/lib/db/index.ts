@@ -5,4 +5,5 @@ export * from "@/lib/db/products";
 export * from "@/lib/db/works";
 export * from "@/lib/db/invoices";
 export * from "@/lib/db/finance";
+export * from "@/lib/db/settings";
 

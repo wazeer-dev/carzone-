@@ -139,7 +139,7 @@ export function ReportsClient() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(objectUrl);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 
       showToast(`Downloaded ${filename}`, "success");
     } finally {

@@ -11,12 +11,14 @@
     "db:seed": "tsx src/scripts/seed-firestore.ts"
   },
   "dependencies": {
+    "@types/qrcode": "^1.5.6",
     "bcryptjs": "^3.0.2",
     "firebase": "^13.5.1",
     "firebase-admin": "^14.7.0",
     "jose": "^6.3.1",
     "lucide-react": "^1.89.0",
     "next": "^15.5.29",
+    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "recharts": "^3.11.3",

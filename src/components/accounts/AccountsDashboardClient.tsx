@@ -8,6 +8,7 @@ import {
   Building2,
   HandCoins,
   Landmark,
+  QrCode,
   ReceiptIndianRupee,
   RefreshCw,
   Smartphone,
@@ -28,7 +29,10 @@ import {
   YAxis,
 } from "recharts";
 import { KpiCard } from "@/components/ui/KpiCard";
+import { Modal } from "@/components/ui/Modal";
 import { PaymentStatusBadge } from "@/components/ui/StatusBadge";
+import { useToast } from "@/components/ui/ToastProvider";
+import { UpiQrModal } from "@/components/accounts/UpiQrModal";
 import { formatCompactINR, formatDate, formatINR, formatPaymentMode } from "@/lib/format";
 
 interface AccountsDashboardData {
@@ -93,9 +97,19 @@ interface AccountsDashboardData {
 }
 
 export function AccountsDashboardClient() {
+  const { showToast } = useToast();
   const [data, setData] = useState<AccountsDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [mounted, setMounted] = useState(false);
+  const [quickUpiOpen, setQuickUpiOpen] = useState(false);
+  const [quickAmount, setQuickAmount] = useState("500");
+  const [quickName, setQuickName] = useState("Walk-in Customer");
+  const [upiModal, setUpiModal] = useState<{
+    amount: number;
+    reference: string;
+    customerName: string;
+    invoiceId?: string;
+  } | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -161,6 +175,14 @@ export function AccountsDashboardClient() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setQuickUpiOpen(true)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+          >
+            <QrCode className="h-3.5 w-3.5" />
+            Receive UPI QR
           </button>
           <Link
             href="/accounts/products"
@@ -245,9 +267,15 @@ export function AccountsDashboardClient() {
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-xl border border-blue-200 bg-blue-50/70 p-4">
+          <button
+            type="button"
+            onClick={() => setQuickUpiOpen(true)}
+            className="flex w-full items-center justify-between rounded-xl border border-blue-200 bg-blue-50/70 p-4 text-left transition-colors hover:border-blue-300 hover:bg-blue-100/70"
+          >
             <div>
-              <p className="text-xs font-medium text-blue-800">UPI Collected Today</p>
+              <p className="text-xs font-medium text-blue-800">
+                UPI Collected Today <span className="ml-1 text-[10px] font-semibold underline">Tap for QR</span>
+              </p>
               <p className="mt-1 font-mono text-xl font-bold text-slate-900 tabular-nums">
                 {formatINR(kpis.todayUpi, false)}
               </p>
@@ -255,7 +283,7 @@ export function AccountsDashboardClient() {
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-100 text-blue-700">
               <Smartphone className="h-5 w-5" />
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center justify-between rounded-xl border border-violet-200 bg-violet-50/70 p-4">
             <div>
@@ -493,12 +521,192 @@ export function AccountsDashboardClient() {
                     )}
                   </div>
                   <PaymentStatusBadge status={inv.paymentStatus} />
+                  {inv.balanceDue > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setUpiModal({
+                          amount: inv.balanceDue,
+                          reference: inv.invoiceNumber,
+                          customerName: inv.customerName,
+                          invoiceId: inv.id,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      <QrCode className="h-3 w-3" /> QR
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
           </div>
         </div>
       </div>
+
+      {/* Quick Receive UPI Setup Modal */}
+      <Modal
+        open={quickUpiOpen}
+        onClose={() => setQuickUpiOpen(false)}
+        title="Receive UPI Payment"
+        subtitle="Enter an amount or tap an unpaid invoice to show a live scannable UPI QR code."
+        maxWidth="md"
+      >
+        <div className="space-y-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const amt = Number(quickAmount);
+              if (!Number.isFinite(amt) || amt <= 0) {
+                showToast("Enter a valid amount greater than ₹0", "error");
+                return;
+              }
+              setQuickUpiOpen(false);
+              setUpiModal({
+                amount: amt,
+                reference: `UPI-${Date.now().toString().slice(-5)}`,
+                customerName: quickName.trim() || "Walk-in Customer",
+              });
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                Customer Name
+              </label>
+              <input
+                type="text"
+                value={quickName}
+                onChange={(e) => setQuickName(e.target.value)}
+                placeholder="Walk-in Customer"
+                className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                Amount to Receive (₹) *
+              </label>
+              <input
+                type="number"
+                min={1}
+                step="0.01"
+                required
+                value={quickAmount}
+                onChange={(e) => setQuickAmount(e.target.value)}
+                className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-sm text-slate-900"
+              />
+            </div>
+            <button
+              type="submit"
+              className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              <QrCode className="h-4 w-4" />
+              Show UPI QR Code
+            </button>
+          </form>
+
+          {recentInvoices.some((inv) => inv.balanceDue > 0) && (
+            <div className="border-t border-slate-200 pt-3">
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Or Collect Open Invoice
+              </p>
+              <div className="space-y-1.5">
+                {recentInvoices
+                  .filter((inv) => inv.balanceDue > 0)
+                  .map((inv) => (
+                    <button
+                      key={inv.id}
+                      type="button"
+                      onClick={() => {
+                        setQuickUpiOpen(false);
+                        setUpiModal({
+                          amount: inv.balanceDue,
+                          reference: inv.invoiceNumber,
+                          customerName: inv.customerName,
+                          invoiceId: inv.id,
+                        });
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-blue-300 hover:bg-blue-50"
+                    >
+                      <span>
+                        <strong className="font-mono">{inv.invoiceNumber}</strong> · {inv.customerName}
+                      </span>
+                      <span className="font-mono font-bold text-blue-700">
+                        {formatINR(inv.balanceDue, false)}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <UpiQrModal
+        open={Boolean(upiModal)}
+        onClose={() => setUpiModal(null)}
+        amount={upiModal?.amount ?? 0}
+        reference={upiModal?.reference ?? "CARZONE-UPI"}
+        customerName={upiModal?.customerName}
+        note={
+          upiModal?.invoiceId
+            ? `Payment for ${upiModal.reference}`
+            : `UPI receipt from ${upiModal?.customerName ?? "Customer"}`
+        }
+        confirmLabel={
+          upiModal?.invoiceId ? "Mark Invoice Paid" : "Record UPI Receipt"
+        }
+        onConfirmPaid={async ({ utr, simulated }) => {
+          if (!upiModal) return;
+          const refText = utr
+            ? simulated
+              ? `UPI Demo Ref: ${utr}`
+              : `UPI UTR: ${utr}`
+            : "UPI QR confirmed";
+
+          if (upiModal.invoiceId) {
+            const res = await fetch(`/api/accounts/invoices/${upiModal.invoiceId}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                amount: upiModal.amount,
+                paymentMode: "UPI",
+                notes: refText,
+              }),
+            });
+            const json = await res.json();
+            if (!res.ok) {
+              showToast(json.error || "Failed to update invoice", "error");
+              throw new Error(json.error || "Failed to update invoice");
+            }
+            showToast(`Paid ${upiModal.reference} via UPI`, "success");
+          } else {
+            const res = await fetch("/api/accounts/ledgers", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "SETTLE_CUSTOMER",
+                partyType: "CUSTOMER",
+                partyName: upiModal.customerName,
+                amount: upiModal.amount,
+                paymentMode: "UPI",
+                reference: utr || upiModal.reference,
+                notes: refText,
+              }),
+            });
+            const json = await res.json();
+            if (!res.ok) {
+              showToast(json.error || "Failed to record UPI receipt", "error");
+              throw new Error(json.error || "Failed to record UPI receipt");
+            }
+            showToast(
+              `Received ${formatINR(upiModal.amount, false)} via UPI`,
+              "success"
+            );
+          }
+          await loadData();
+        }}
+      />
     </div>
   );
 }

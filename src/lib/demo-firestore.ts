@@ -1012,6 +1012,11 @@ function seedDemoDatabase(db: DemoFirestore): void {
   put(COLLECTIONS.COUNTERS, "workJobs", { seq: 107, updatedAt: now });
   put(COLLECTIONS.COUNTERS, "invoices", { seq: 142, updatedAt: now });
   put(COLLECTIONS.COUNTERS, "expenses", { seq: 82, updatedAt: now });
+  put(COLLECTIONS.SETTINGS, "shop", {
+    upiId: "carzonepro@okaxis",
+    payeeName: "CarZone Auto Accessories",
+    updatedAt: now,
+  });
 }
 
 const demoStorage = new AsyncLocalStorage<DemoFirestore>();

@@ -13,6 +13,7 @@ import {
   Minus,
   Plus,
   Printer,
+  QrCode,
   ReceiptIndianRupee,
   Search,
   ShoppingCart,
@@ -25,8 +26,14 @@ import { DataColumn, DataTable } from "@/components/ui/DataTable";
 import { Modal } from "@/components/ui/Modal";
 import { PaymentStatusBadge } from "@/components/ui/StatusBadge";
 import { useToast } from "@/components/ui/ToastProvider";
+import { UpiQrCode } from "@/components/accounts/UpiQrCode";
+import {
+  UpiQrModal,
+  type UpiSettingsDTO,
+} from "@/components/accounts/UpiQrModal";
 import { formatDate, formatINR, formatPaymentMode } from "@/lib/format";
 import { calculateGstInvoice, type GstLineInput } from "@/lib/gst";
+import { buildUpiUri, DEFAULT_PAYEE_NAME, DEFAULT_UPI_ID } from "@/lib/upi";
 import { GST_RATES, type PaymentMode, type TaxType, type UserRole } from "@/types";
 
 interface ProductOption {
@@ -144,12 +151,25 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
   const [payMode, setPayMode] = useState<"CASH" | "UPI" | "BANK_TRANSFER">("UPI");
   const [payNotes, setPayNotes] = useState("");
 
+  // UPI QR State
+  const [upiSettings, setUpiSettings] = useState<UpiSettingsDTO>({
+    upiId: DEFAULT_UPI_ID,
+    payeeName: DEFAULT_PAYEE_NAME,
+  });
+  const [demoMode, setDemoMode] = useState(false);
+  const [upiModal, setUpiModal] = useState<
+    | { kind: "POS"; amount: number; reference: string; customerName: string }
+    | { kind: "INVOICE"; invoice: InvoiceDTO; amount: number; notes?: string }
+    | null
+  >(null);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [invRes, prodRes] = await Promise.all([
+      const [invRes, prodRes, setRes] = await Promise.all([
         fetch("/api/accounts/invoices", { cache: "no-store" }),
         fetch("/api/accounts/products", { cache: "no-store" }),
+        fetch("/api/accounts/settings", { cache: "no-store" }),
       ]);
       if (invRes.ok) {
         const iJson = await invRes.json();
@@ -159,6 +179,16 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
       if (prodRes.ok) {
         const pJson = await prodRes.json();
         setProducts(pJson.products || []);
+      }
+      if (setRes.ok) {
+        const sJson = await setRes.json();
+        if (sJson.settings?.upiId) {
+          setUpiSettings({
+            upiId: sJson.settings.upiId,
+            payeeName: sJson.settings.payeeName || DEFAULT_PAYEE_NAME,
+          });
+        }
+        if (typeof sJson.demoMode === "boolean") setDemoMode(sJson.demoMode);
       }
     } finally {
       setLoading(false);
@@ -340,6 +370,63 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
     ]);
   }
 
+  async function submitPosSale(upiInfo?: { utr?: string; simulated?: boolean }) {
+    const effectiveName = customerName.trim() || "Walk-in Customer";
+    const effectivePhone = customerPhone.trim() || "Walk-in";
+    const paidAmt =
+      paymentMode === "CREDIT"
+        ? 0
+        : isPartial
+          ? Math.min(Number(partialPaid) || 0, liveCalc.grandTotal)
+          : liveCalc.grandTotal;
+
+    const noteParts = [notes.trim()];
+    if (upiInfo?.utr) {
+      noteParts.push(
+        upiInfo.simulated ? `UPI Demo Ref: ${upiInfo.utr}` : `UPI UTR: ${upiInfo.utr}`
+      );
+    }
+    const mergedNotes = noteParts.filter(Boolean).join(" · ") || null;
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/accounts/invoices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workJobId: linkedWorkId,
+          customerName: effectiveName,
+          customerPhone: effectivePhone,
+          customerGstin: customerGstin || null,
+          vehicleNumber: vehicleNumber || null,
+          carMakeModel: carMakeModel || null,
+          taxType,
+          placeOfSupply,
+          discount: isAdmin ? Number(discount) || 0 : 0,
+          paidAmount: paidAmt,
+          paymentMode,
+          notes: mergedNotes,
+          items: lines,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || "Checkout failed", "error");
+        throw new Error(data.error || "Checkout failed");
+      }
+
+      setLastIssuedInvoice(data.invoice);
+      showToast(
+        `Bill ${data.invoice.invoiceNumber} completed (${formatINR(data.invoice.grandTotal, false)})`,
+        "success"
+      );
+      resetPos();
+      await loadData();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleCheckout(e: React.FormEvent) {
     e.preventDefault();
     if (lines.length === 0) {
@@ -361,39 +448,47 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
       return;
     }
 
+    if (paymentMode === "UPI" && paidAmt > 0) {
+      setUpiModal({
+        kind: "POS",
+        amount: paidAmt,
+        reference: linkedJobLabel ? `POS-${linkedJobLabel}` : `POS-${Date.now().toString().slice(-5)}`,
+        customerName: effectiveName,
+      });
+      return;
+    }
+
+    try {
+      await submitPosSale();
+    } catch {
+      // Toast already displayed
+    }
+  }
+
+  async function submitBalancePayment(
+    invoice: InvoiceDTO,
+    amount: number,
+    mode: "CASH" | "UPI" | "BANK_TRANSFER",
+    noteText: string
+  ) {
     setSubmitting(true);
     try {
-      const res = await fetch("/api/accounts/invoices", {
-        method: "POST",
+      const res = await fetch(`/api/accounts/invoices/${invoice.id}`, {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workJobId: linkedWorkId,
-          customerName: effectiveName,
-          customerPhone: effectivePhone,
-          customerGstin: customerGstin || null,
-          vehicleNumber: vehicleNumber || null,
-          carMakeModel: carMakeModel || null,
-          taxType,
-          placeOfSupply,
-          discount: isAdmin ? Number(discount) || 0 : 0,
-          paidAmount: paidAmt,
-          paymentMode,
-          notes: notes || null,
-          items: lines,
+          amount,
+          paymentMode: mode,
+          notes: noteText,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || "Checkout failed", "error");
-        return;
+        showToast(data.error || "Payment failed", "error");
+        throw new Error(data.error || "Payment failed");
       }
-
-      setLastIssuedInvoice(data.invoice);
-      showToast(
-        `Bill ${data.invoice.invoiceNumber} completed (${formatINR(data.invoice.grandTotal, false)})`,
-        "success"
-      );
-      resetPos();
+      showToast(`Collected payment for ${invoice.invoiceNumber}`, "success");
+      setPayTarget(null);
       await loadData();
     } finally {
       setSubmitting(false);
@@ -403,27 +498,10 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
   async function handleCollectBalance(e: React.FormEvent) {
     e.preventDefault();
     if (!payTarget) return;
-    setSubmitting(true);
     try {
-      const res = await fetch(`/api/accounts/invoices/${payTarget.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          amount: Number(payAmount),
-          paymentMode: payMode,
-          notes: payNotes,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || "Payment failed", "error");
-        return;
-      }
-      showToast(`Collected payment for ${payTarget.invoiceNumber}`, "success");
-      setPayTarget(null);
-      await loadData();
-    } finally {
-      setSubmitting(false);
+      await submitBalancePayment(payTarget, Number(payAmount), payMode, payNotes);
+    } catch {
+      // Toast already displayed
     }
   }
 
@@ -502,18 +580,33 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
       render: (i) => (
         <div className="inline-flex items-center gap-1.5">
           {i.balanceDue > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setPayTarget(i);
-                setPayAmount(String(i.balanceDue));
-                setPayMode("UPI");
-                setPayNotes("");
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700 hover:bg-amber-100"
-            >
-              <CreditCard className="h-3 w-3" /> Collect
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setUpiModal({
+                    kind: "INVOICE",
+                    invoice: i,
+                    amount: i.balanceDue,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+              >
+                <QrCode className="h-3 w-3" /> UPI QR
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPayTarget(i);
+                  setPayAmount(String(i.balanceDue));
+                  setPayMode("UPI");
+                  setPayNotes("");
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700 hover:bg-amber-100"
+              >
+                <CreditCard className="h-3 w-3" /> Collect
+              </button>
+            </>
           )}
           <Link
             href={`/accounts/invoices/${i.id}/print`}
@@ -1134,18 +1227,83 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
                     />
                   </div>
                 )}
+
+                {/* Live UPI QR Preview */}
+                {paymentMode === "UPI" && liveCalc.grandTotal > 0 && (
+                  <div className="flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50/70 p-3">
+                    <UpiQrCode
+                      uri={buildUpiUri({
+                        upiId: upiSettings.upiId,
+                        payeeName: upiSettings.payeeName,
+                        amount: isPartial
+                          ? Math.min(Number(partialPaid) || 0, liveCalc.grandTotal)
+                          : liveCalc.grandTotal,
+                        transactionRef: linkedJobLabel ? `POS-${linkedJobLabel}` : "CARZONE-POS",
+                      })}
+                      size={76}
+                      className="shrink-0"
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="text-xs font-semibold text-blue-900">
+                        Instant UPI QR Ready
+                      </p>
+                      <p className="truncate font-mono text-[11px] text-blue-700">
+                        {upiSettings.upiId}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const upiAmt = isPartial
+                            ? Math.min(Number(partialPaid) || 0, liveCalc.grandTotal)
+                            : liveCalc.grandTotal;
+                          if (upiAmt <= 0) {
+                            showToast("Enter the UPI amount paid now", "error");
+                            return;
+                          }
+                          setUpiModal({
+                            kind: "POS",
+                            amount: upiAmt,
+                            reference: linkedJobLabel
+                              ? `POS-${linkedJobLabel}`
+                              : `POS-${Date.now().toString().slice(-5)}`,
+                            customerName: customerName.trim() || "Walk-in Customer",
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <QrCode className="h-3 w-3" />
+                        Expand QR to Pay
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
             <button
               type="submit"
               disabled={submitting || lines.length === 0}
-              className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className={`flex h-11 w-full items-center justify-center gap-2 rounded-lg text-sm font-semibold text-white transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                paymentMode === "UPI"
+                  ? "bg-blue-600 hover:bg-blue-700"
+                  : "bg-emerald-600 hover:bg-emerald-700"
+              }`}
             >
-              <ReceiptIndianRupee className="h-4 w-4" />
+              {paymentMode === "UPI" ? (
+                <QrCode className="h-4 w-4" />
+              ) : (
+                <ReceiptIndianRupee className="h-4 w-4" />
+              )}
               {submitting
                 ? "Completing Sale..."
-                : `Complete Bill · ${formatINR(liveCalc.grandTotal, false)}`}
+                : paymentMode === "UPI"
+                  ? `Show UPI QR & Complete · ${formatINR(
+                      isPartial
+                        ? Math.min(Number(partialPaid) || 0, liveCalc.grandTotal)
+                        : liveCalc.grandTotal,
+                      false
+                    )}`
+                  : `Complete Bill · ${formatINR(liveCalc.grandTotal, false)}`}
             </button>
           </form>
         </div>
@@ -1245,7 +1403,7 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
               className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900"
             />
           </div>
-          <div className="flex justify-end gap-2.5 border-t border-slate-200 pt-4">
+          <div className="flex flex-wrap justify-end gap-2.5 border-t border-slate-200 pt-4">
             <button
               type="button"
               onClick={() => setPayTarget(null)}
@@ -1253,6 +1411,24 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
             >
               Cancel
             </button>
+            {payMode === "UPI" && payTarget && (
+              <button
+                type="button"
+                disabled={submitting || Number(payAmount) <= 0}
+                onClick={() =>
+                  setUpiModal({
+                    kind: "INVOICE",
+                    invoice: payTarget,
+                    amount: Number(payAmount) || payTarget.balanceDue,
+                    notes: payNotes,
+                  })
+                }
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                Show UPI QR
+              </button>
+            )}
             <button
               type="submit"
               disabled={submitting}
@@ -1263,6 +1439,56 @@ export function InvoicesClient({ userRole }: { userRole: UserRole }) {
           </div>
         </form>
       </Modal>
+
+      <UpiQrModal
+        open={Boolean(upiModal)}
+        onClose={() => setUpiModal(null)}
+        amount={upiModal?.amount ?? 0}
+        reference={
+          upiModal?.kind === "INVOICE"
+            ? upiModal.invoice.invoiceNumber
+            : upiModal?.reference ?? "CARZONE-POS"
+        }
+        customerName={
+          upiModal?.kind === "INVOICE"
+            ? upiModal.invoice.customerName
+            : upiModal?.customerName
+        }
+        note={
+          upiModal?.kind === "INVOICE"
+            ? `Payment for ${upiModal.invoice.invoiceNumber}`
+            : "CarZone POS Bill"
+        }
+        settings={upiSettings}
+        demoMode={demoMode}
+        onSettingsUpdated={(next) => setUpiSettings(next)}
+        confirmLabel={
+          upiModal?.kind === "POS"
+            ? "Mark Paid & Issue Bill"
+            : "Mark Paid & Update Bill"
+        }
+        onConfirmPaid={async ({ utr, simulated }) => {
+          if (!upiModal) return;
+          if (upiModal.kind === "POS") {
+            await submitPosSale({ utr, simulated });
+            return;
+          }
+          const refText = utr
+            ? simulated
+              ? `UPI Demo Ref: ${utr}`
+              : `UPI UTR: ${utr}`
+            : "UPI QR confirmed";
+          const noteText = [upiModal.notes?.trim(), refText]
+            .filter(Boolean)
+            .join(" · ");
+          await submitBalancePayment(
+            upiModal.invoice,
+            upiModal.amount,
+            "UPI",
+            noteText
+          );
+        }}
+      />
     </div>
   );
 }
